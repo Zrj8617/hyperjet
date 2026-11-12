@@ -19,7 +19,7 @@ from environment_v2.simulator import Simulator
 from experiments_v2.runs.metrics import (
     EpisodeMetrics, FlightStats, direction_cosines, summarize,
 )
-from methods_v2.baselines.policies import choose_heft
+from methods_v2.baselines.policies import choose_heft, choose_heft_uav
 from methods_v2.ers import ERS
 from methods_v2.mappo.features import FeatureBuilder
 from methods_v2.mappo.policy import Policy
@@ -109,10 +109,11 @@ def summarize_case(
     }
 
 
-def run_case(settings, policy, user_info, label, episodes, raw_stream):
+def run_case(settings, policy, user_info, placement, label, episodes, raw_stream):
     """确定性重放评估集，并写全部 episode 的逐时隙记录。"""
     simulator = Simulator(settings)
     builder = FeatureBuilder(settings, ERS(simulator.router, settings), user_info)
+    choose_placement = {"heft": choose_heft, "heft_uav": choose_heft_uav}[placement]
     metrics, flight_metrics, slot_rows = [], [], []
     trajectory, ue_frames = [], {}
     hotspots = final_positions = None
@@ -137,7 +138,7 @@ def run_case(settings, policy, user_info, label, episodes, raw_stream):
             means = flight_mean(policy, features)
             cosines = direction_cosines(snapshot, means)
             flight, sample, _ = policy.act(features, None, deterministic=True)
-            placements = choose_heft(snapshot, builder.ers)
+            placements = choose_placement(snapshot, builder.ers)
             candidate = (
                 positions[:, :2]
                 + flight * settings.uav.max_speed * settings.uav.flight_duration_s
@@ -292,7 +293,7 @@ def main():
                 policy, args = load_policy(checkpoint_path, settings, simulator.router)
                 torch.set_num_threads(args.training_threads)
                 summary, trajectory, ue_frames = run_case(
-                    settings, policy, args.user_info, label, options.episodes, raw_stream,
+                    settings, policy, args.user_info, args.placement, label, options.episodes, raw_stream,
                 )
                 summaries.append(summary)
                 if (

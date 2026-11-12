@@ -19,7 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from environment_v2.settings import load_settings
 from environment_v2.simulator import Simulator
 from experiments_v2.runs.metrics import EpisodeMetrics, summarize
-from methods_v2.baselines.policies import choose_greedy, choose_heft, sample_flight
+from methods_v2.baselines.policies import choose_greedy, choose_heft, choose_heft_uav, sample_flight
 from methods_v2.ers import ERS
 from methods_v2.learning.mappo import MAPPO
 from methods_v2.mappo.buffer import FlightRolloutBuffer
@@ -63,13 +63,14 @@ def collect_episode(job):
         sampling_seed = np.random.SeedSequence([seed, episode]).generate_state(1, dtype=np.uint64)[0]
         generator = torch.Generator().manual_seed(int(sampling_seed))
     snapshot = simulator.reset(seed, episode)
+    choose_placement = {"heft": choose_heft, "heft_uav": choose_heft_uav}[args.placement]
     metrics, samples, rewards, values = EpisodeMetrics(), [], [], []
     policy.actor.eval()
     policy.critic.eval()
     while snapshot is not None:
         features = builder.build(snapshot)
         flight, sample, value = policy.act(features, generator, deterministic=deterministic)
-        placements = choose_heft(snapshot, builder.ers)
+        placements = choose_placement(snapshot, builder.ers)
         result, following = simulator.step(flight, placements)
         reward = compute_reward(result, simulator.settings.scheduling.deadline_s, args.expected_arrivals)
         metrics.add(snapshot, result, placements)
@@ -225,6 +226,8 @@ def load_args(options):
         args.flight_actor = options.flight_actor
     if options.user_info is not None:
         args.user_info = options.user_info
+    if options.placement is not None:
+        args.placement = options.placement
     if options.episodes_per_update is not None:
         args.episodes_per_update = options.episodes_per_update
     if options.rollout_workers is not None:
@@ -245,6 +248,7 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--flight-actor", choices=("shared", "per_uav", "shared_id"))
     parser.add_argument("--user-info", choices=("full", "quadrant", "count"))
+    parser.add_argument("--placement", choices=("heft", "heft_uav"))
     parser.add_argument("--resume", type=Path, help="从 checkpoint 接着训练")
     options = parser.parse_args()
     if options.command == "train" and options.name is None:
