@@ -1,4 +1,4 @@
-# actor 学习率。
+# 两个 actor 共用的学习率。
 lr = 0.0005
 # critic 学习率。
 critic_lr = 0.0005
@@ -12,13 +12,13 @@ ppo_epoch = 15
 num_mini_batch = 1
 # 策略比值与归一化价值的裁剪范围。
 clip_param = 0.2
-# 联合动作熵的系数。
+# 飞行和放置 actor 各自使用的熵正则系数。
 entropy_coef = 0.01
 # 价值损失系数。
 value_loss_coef = 1.0
 # actor 与 critic 各自的梯度范数上限。
 max_grad_norm = 10.0
-# 奖励折扣因子。
+# 团队奖励的折扣因子；联合模式下两个 actor 共用。
 gamma = 0.99
 # GAE 递推系数。
 gae_lambda = 0.95
@@ -34,7 +34,9 @@ gain = 0.01
 flight_actor = "shared"
 # actor 看到的关联用户信息：full = 人数 + 重心 + 象限（32 维），quadrant = 人数 + 象限（30 维），count = 只有人数（26 维）。
 user_info = "full"
-# 固定放置策略：heft（全局版）或 heft_uav（各自版）。
+# 飞行方式：actor（学习）或 follow（固定规则）。
+flight = "actor"
+# 放置方式：actor（学习）、heft（全局版）或 heft_uav（各自版）。
 placement = "heft"
 
 # 每次更新前采样的完整回合数。

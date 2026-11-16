@@ -1,10 +1,12 @@
-"""并行采样完整回合，训练只控制飞行的 MLP MAPPO。"""
+"""并行采样完整回合，训练飞行、放置或联合 MLP MAPPO。"""
 
 import argparse
+import ctypes
 import json
 import multiprocessing as mp
 from pathlib import Path
 import shutil
+import signal
 import sys
 from time import perf_counter
 import tomllib
@@ -19,18 +21,20 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from environment_v2.settings import load_settings
 from environment_v2.simulator import Simulator
 from experiments_v2.runs.metrics import EpisodeMetrics, summarize
-from methods_v2.baselines.policies import choose_greedy, choose_heft, choose_heft_uav, sample_flight
+from methods_v2.baselines.policies import choose_greedy, choose_heft, choose_heft_uav, sample_flight, follow_users
 from methods_v2.ers import ERS
 from methods_v2.learning.mappo import MAPPO
-from methods_v2.mappo.buffer import FlightRolloutBuffer
+from methods_v2.learning.profiling import aggregate_process_memory, process_memory
+from methods_v2.mappo.buffer import FlightRolloutBuffer, JointRolloutBuffer, PlacementRolloutBuffer
 from methods_v2.mappo.features import FeatureBuilder
-from methods_v2.mappo.policy import Policy
+from methods_v2.mappo.policy import Policy, checkpoint_args
 from methods_v2.mappo.reward import compute_reward
 
 
 def initialize_worker(settings, args):
     """每个采样进程只建立一次环境、特征构造器和策略。"""
     global worker_state
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
     torch.set_num_threads(1)
     simulator = Simulator(settings)
     builder = FeatureBuilder(settings, ERS(simulator.router, settings), args.user_info)
@@ -52,25 +56,43 @@ def numpy_state(module):
 
 
 def collect_episode(job):
-    """装载本批参数，用飞行 actor 和固定 HEFT 放置运行完整回合。"""
+    """装载本批策略参数，使用对应策略组合运行完整回合。"""
     started = perf_counter()
-    seed, episode, actor, critic, deterministic = job
+    seed, episode, actor_state, critic, deterministic = job
     simulator, builder, policy, args = worker_state
-    policy.actor.load_state_dict(tensor_state(actor))
+    if policy.joint:
+        flight_actor, placement_actor = actor_state
+        policy.flight_actor.load_state_dict(tensor_state(flight_actor))
+        policy.placement_actor.load_state_dict(tensor_state(placement_actor))
+        policy.flight_actor.eval()
+        policy.placement_actor.eval()
+    else:
+        policy.actor.load_state_dict(tensor_state(actor_state))
+        policy.actor.eval()
     policy.critic.load_state_dict(tensor_state(critic))
+    policy.critic.eval()
+
     generator = None
     if not deterministic:
         sampling_seed = np.random.SeedSequence([seed, episode]).generate_state(1, dtype=np.uint64)[0]
         generator = torch.Generator().manual_seed(int(sampling_seed))
     snapshot = simulator.reset(seed, episode)
-    choose_placement = {"heft": choose_heft, "heft_uav": choose_heft_uav}[args.placement]
+    flight_rng = np.random.default_rng(np.random.SeedSequence([seed, episode, 101]))
     metrics, samples, rewards, values = EpisodeMetrics(), [], [], []
-    policy.actor.eval()
-    policy.critic.eval()
     while snapshot is not None:
         features = builder.build(snapshot)
-        flight, sample, value = policy.act(features, generator, deterministic=deterministic)
-        placements = choose_placement(snapshot, builder.ers)
+        action, sample, value = policy.act(features, generator, deterministic=deterministic)
+        if policy.joint:
+            flight, placements = action
+        elif args.flight == "follow":
+            flight = follow_users(snapshot, simulator.settings, flight_rng)
+            placements = action
+        else:
+            flight = action
+            placements = {
+                "heft": choose_heft,
+                "heft_uav": choose_heft_uav,
+            }[args.placement](snapshot, builder.ers)
         result, following = simulator.step(flight, placements)
         reward = compute_reward(result, simulator.settings.scheduling.deadline_s, args.expected_arrivals)
         metrics.add(snapshot, result, placements)
@@ -80,8 +102,12 @@ def collect_episode(job):
             rewards.append(reward)
             values.append(value)
         snapshot = following
-    return dict(episode=episode, samples=samples, rewards=rewards, values=values,
-                metrics=metrics, elapsed_s=perf_counter() - started)
+    memory = process_memory()
+    return dict(
+        episode=episode, samples=samples, rewards=rewards, values=values,
+        metrics=metrics, elapsed_s=perf_counter() - started,
+        worker_rss_mb=memory["rss_mb"], worker_peak_rss_mb=memory["peak_rss_mb"],
+    )
 
 
 def train(settings, args, updates, seed_output, emit, checkpoint):
@@ -98,9 +124,15 @@ def train(settings, args, updates, seed_output, emit, checkpoint):
     trainer = MAPPO(policy, args)
     episode, first_update = 0, 1
     if checkpoint is not None:
-        policy.actor.load_state_dict(checkpoint["actor"])
+        if policy.joint:
+            policy.flight_actor.load_state_dict(checkpoint["flight_actor"])
+            policy.placement_actor.load_state_dict(checkpoint["placement_actor"])
+            trainer.flight_optimizer.load_state_dict(checkpoint["flight_optimizer"])
+            trainer.placement_optimizer.load_state_dict(checkpoint["placement_optimizer"])
+        else:
+            policy.actor.load_state_dict(checkpoint["actor"])
+            trainer.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
         policy.critic.load_state_dict(checkpoint["critic"])
-        trainer.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
         trainer.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
         trainer.value_normalizer.load_state_dict(checkpoint["value_normalizer"])
         rng.bit_generator.state = checkpoint["numpy_rng"]
@@ -109,31 +141,79 @@ def train(settings, args, updates, seed_output, emit, checkpoint):
     with mp.get_context("spawn").Pool(args.rollout_workers, initializer=initialize_worker,
                                       initargs=(settings, args)) as pool:
         for update in range(first_update, updates + 1):
-            buffer, metrics = FlightRolloutBuffer(args), []
-            actor, critic = numpy_state(policy.actor), numpy_state(policy.critic)
-            jobs = [(args.train_seed, index, actor, critic, False)
+            if policy.joint:
+                buffer_class = JointRolloutBuffer
+                actor_state = (
+                    numpy_state(policy.flight_actor),
+                    numpy_state(policy.placement_actor),
+                )
+            elif args.flight == "actor":
+                buffer_class = FlightRolloutBuffer
+                actor_state = numpy_state(policy.actor)
+            else:
+                buffer_class = PlacementRolloutBuffer
+                actor_state = numpy_state(policy.actor)
+            buffer, metrics = buffer_class(args), []
+            critic = numpy_state(policy.critic)
+            jobs = [(args.train_seed, index, actor_state, critic, False)
                     for index in range(episode, episode + args.episodes_per_update)]
+            worker_reported_peak_rss_mb = 0.0
             for result in pool.map(collect_episode, jobs, chunksize=1):
                 item = result["metrics"]
                 buffer.add_episode(result["samples"], result["rewards"], result["values"])
                 metrics.append(item)
+                worker_reported_peak_rss_mb = max(
+                    worker_reported_peak_rss_mb, result["worker_peak_rss_mb"],
+                )
                 emit(dict(kind="train_episode", update=update, seed=args.train_seed,
-                          episode=result["episode"], elapsed_s=result["elapsed_s"], **item.report()))
+                          episode=result["episode"], slot_count=len(result["samples"]),
+                          reward_count=len(result["rewards"]), value_count=len(result["values"]),
+                          elapsed_s=result["elapsed_s"], **item.report()))
             episode += args.episodes_per_update
             sampling_s = perf_counter() - started
+            parent_after_sampling = process_memory()
+            workers_after_sampling = aggregate_process_memory(
+                [process.pid for process in pool._pool],
+            )
             updating = perf_counter()
+            task_count = sum(len(sample["owners"]) for samples, _, _ in buffer.episodes
+                             for sample in samples) if args.placement == "actor" else None
             losses = trainer.train(buffer, rng)
             update_s = perf_counter() - updating
+            parent_after_update = process_memory()
             mean, variance = trainer.value_normalizer.running_mean_var()
+            if policy.joint:
+                actor_log = {
+                    "flight_log_std": policy.flight_actor.log_std_values().detach().cpu().tolist(),
+                    "placement_tasks": task_count,
+                }
+            elif args.flight == "actor":
+                actor_log = {"flight_log_std": policy.actor.log_std_values().detach().cpu().tolist()}
+            else:
+                actor_log = {"placement_tasks": task_count}
             emit(dict(kind="update", update=update, elapsed_s=perf_counter() - started,
                       sampling_s=sampling_s, update_s=update_s,
-                      flight_log_std=policy.actor.log_std_values().detach().cpu().tolist(),
+                      parent_after_sampling_rss_mb=parent_after_sampling["rss_mb"],
+                      parent_after_update_rss_mb=parent_after_update["rss_mb"],
+                      parent_peak_rss_mb=parent_after_update["peak_rss_mb"],
+                      workers_after_sampling_rss_mb=workers_after_sampling["rss_mb_sum"],
+                      workers_after_sampling_rss_mb_max=workers_after_sampling["rss_mb_max"],
+                      workers_peak_rss_mb_sum=workers_after_sampling["peak_rss_mb_sum"],
+                      worker_reported_peak_rss_mb_max=worker_reported_peak_rss_mb,
+                      **actor_log,
                       **summarize(metrics), **losses,
                       valuenorm_mean=mean.tolist(), valuenorm_variance=variance.tolist()))
             if update % args.evaluation_interval == 0:
                 evaluation = []
-                actor, critic = numpy_state(policy.actor), numpy_state(policy.critic)
-                jobs = [(args.evaluation_seed, index, actor, critic, True)
+                if policy.joint:
+                    actor_state = (
+                        numpy_state(policy.flight_actor),
+                        numpy_state(policy.placement_actor),
+                    )
+                else:
+                    actor_state = numpy_state(policy.actor)
+                critic = numpy_state(policy.critic)
+                jobs = [(args.evaluation_seed, index, actor_state, critic, True)
                         for index in range(args.evaluation_episodes)]
                 for result in pool.map(collect_episode, jobs, chunksize=1):
                     item = result["metrics"]
@@ -141,13 +221,31 @@ def train(settings, args, updates, seed_output, emit, checkpoint):
                     emit(dict(kind="evaluation_episode", update=update, seed=args.evaluation_seed,
                               episode=result["episode"], elapsed_s=result["elapsed_s"], **item.report()))
                 emit(dict(kind="evaluation", update=update, **summarize(evaluation)))
-            torch.save(dict(update=update, next_episode=episode, args=vars(args),
-                            actor=policy.actor.state_dict(), critic=policy.critic.state_dict(),
-                            actor_optimizer=trainer.actor_optimizer.state_dict(),
-                            critic_optimizer=trainer.critic_optimizer.state_dict(),
-                            value_normalizer=trainer.value_normalizer.state_dict(),
-                            numpy_rng=rng.bit_generator.state),
-                       seed_output / "checkpoints" / f"checkpoint_{update:04d}.pt")
+            checkpoint_state = dict(
+                update=update,
+                next_episode=episode,
+                args=vars(args),
+                critic=policy.critic.state_dict(),
+                critic_optimizer=trainer.critic_optimizer.state_dict(),
+                value_normalizer=trainer.value_normalizer.state_dict(),
+                numpy_rng=rng.bit_generator.state,
+            )
+            if policy.joint:
+                checkpoint_state.update(
+                    flight_actor=policy.flight_actor.state_dict(),
+                    placement_actor=policy.placement_actor.state_dict(),
+                    flight_optimizer=trainer.flight_optimizer.state_dict(),
+                    placement_optimizer=trainer.placement_optimizer.state_dict(),
+                )
+            else:
+                checkpoint_state.update(
+                    actor=policy.actor.state_dict(),
+                    actor_optimizer=trainer.actor_optimizer.state_dict(),
+                )
+            torch.save(
+                checkpoint_state,
+                seed_output / "checkpoints" / f"checkpoint_{update:04d}.pt",
+            )
             started = perf_counter()
 
 
@@ -219,19 +317,34 @@ def load_args(options):
             args = SimpleNamespace(**tomllib.load(stream))
     else:
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=False)
-        args = SimpleNamespace(**checkpoint["args"])
+        args = checkpoint_args(checkpoint["args"])
     if options.seed is not None:
         args.train_seed = options.seed
     if options.flight_actor is not None:
         args.flight_actor = options.flight_actor
     if options.user_info is not None:
         args.user_info = options.user_info
+    if options.flight is not None:
+        args.flight = options.flight
+    if options.gamma is not None:
+        args.gamma = options.gamma
     if options.placement is not None:
         args.placement = options.placement
     if options.episodes_per_update is not None:
         args.episodes_per_update = options.episodes_per_update
     if options.rollout_workers is not None:
         args.rollout_workers = options.rollout_workers
+    if options.placement_chunk_size is not None:
+        args.placement_chunk_size = options.placement_chunk_size
+    if checkpoint is not None:
+        saved_args = checkpoint_args(checkpoint["args"])
+        saved_mode = (saved_args.flight, saved_args.placement)
+        current_mode = (args.flight, args.placement)
+        if current_mode != saved_mode:
+            raise ValueError(
+                "续训必须保持 checkpoint 的 flight/placement 模式；"
+                "单 actor checkpoint 不自动转换为联合训练。",
+            )
     return args, checkpoint
 
 
@@ -240,15 +353,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("train", "check-reward", "smoke"))
     parser.add_argument("--name")
+    parser.add_argument("--output", type=Path, help="覆盖本次运行输出目录")
     parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config")
     parser.add_argument("--method-config", type=Path, default=PROJECT_ROOT / "config/methods/mappo.toml")
     parser.add_argument("--updates", type=int, help="累计更新次数目标，续训时也使用总次数")
     parser.add_argument("--episodes-per-update", type=int)
     parser.add_argument("--rollout-workers", type=int)
+    parser.add_argument("--placement-chunk-size", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--flight-actor", choices=("shared", "per_uav", "shared_id"))
     parser.add_argument("--user-info", choices=("full", "quadrant", "count"))
-    parser.add_argument("--placement", choices=("heft", "heft_uav"))
+    parser.add_argument("--flight", choices=("actor", "follow"))
+    parser.add_argument("--gamma", type=float)
+    parser.add_argument("--placement", choices=("actor", "heft", "heft_uav"))
     parser.add_argument("--resume", type=Path, help="从 checkpoint 接着训练")
     options = parser.parse_args()
     if options.command == "train" and options.name is None:
@@ -266,15 +383,21 @@ def main():
     settings = load_settings(options.config)
     if options.command == "train":
         name = options.name
-        output = PROJECT_ROOT / "output/runs" / name
+        output = options.output if options.output is not None else PROJECT_ROOT / "output/runs" / name
+        if not output.is_absolute():
+            output = PROJECT_ROOT / output
     elif options.command == "check-reward":
         name = "reward"
         output = PROJECT_ROOT / "output/checks/reward"
         if output.exists():
             shutil.rmtree(output)
     else:
-        name = f"smoke-{args.flight_actor}"
-        output = PROJECT_ROOT / "output/checks/smoke" / args.flight_actor
+        if args.flight == "actor" and args.placement == "actor":
+            name = "joint"
+        else:
+            name = (f"s2-gamma{str(args.gamma).replace('0.', '').removesuffix('.0')}"
+                    if args.flight == "follow" else args.flight_actor)
+        output = PROJECT_ROOT / "output/checks/smoke" / name
         if output.exists():
             shutil.rmtree(output)
     seed_output = output / f"seed{args.train_seed}"
@@ -290,10 +413,37 @@ def main():
             log.write(line + "\n")
             log.flush()
 
-        emit(dict(kind="configuration", name=name, command=options.command,
-                  output=str(output), method=vars(args), ppo_action_fields=["flight"],
-                  rollout_sample_fields=["observations", "state", "flight", "log_probs"],
-                  environment={key: vars(value) for key, value in settings._asdict().items()}))
+        joint = args.flight == "actor" and args.placement == "actor"
+        if joint:
+            ppo_action_fields = ["flight", "placements"]
+            rollout_sample_fields = [
+                "observations", "state", "flight", "flight_log_probs",
+                "task_features", "available_actions", "owners", "placements",
+                "placement_log_probs",
+            ]
+        elif args.flight == "actor":
+            ppo_action_fields = ["flight"]
+            rollout_sample_fields = ["observations", "state", "flight", "log_probs"]
+        else:
+            ppo_action_fields = ["placements"]
+            rollout_sample_fields = [
+                "observations", "state", "task_features", "available_actions",
+                "owners", "placements", "log_probs",
+            ]
+        emit(dict(
+            kind="configuration", name=name, command=options.command,
+            output=str(output), method=vars(args),
+            ppo_action_fields=ppo_action_fields,
+            rollout_sample_fields=rollout_sample_fields,
+            gamma=args.gamma,
+            flight_actor=args.flight_actor,
+            episodes_per_update=args.episodes_per_update,
+            rollout_workers=args.rollout_workers,
+            actor_optimizer_count=2 if joint else 1,
+            critic_optimizer_count=1,
+            optimizer_count=3 if joint else 2,
+            environment={key: vars(value) for key, value in settings._asdict().items()},
+        ))
         if options.command in ("train", "smoke"):
             train(settings, args, options.updates, seed_output, emit, checkpoint)
         else:

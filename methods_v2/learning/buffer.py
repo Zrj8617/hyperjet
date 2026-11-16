@@ -35,6 +35,13 @@ class RolloutBuffer:
         self.value_preds = np.concatenate(predictions)
         self.returns = np.concatenate(returns)
 
+    def release_training_storage(self):
+        """固定训练 batch 建立后释放原始回合、时隙样本和 GAE 数组。"""
+        self.episodes.clear()
+        self.samples.clear()
+        self.value_preds = None
+        self.returns = None
+
     def feed_forward_generator(self, advantages, rng):
         """按时隙打乱，每个时隙保留所有智能体，价值只取一次。"""
         size = len(self.samples) // self.args.num_mini_batch
