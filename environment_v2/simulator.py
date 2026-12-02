@@ -32,8 +32,13 @@ class Simulator:
         self.streams = RandomStreams(seed, episode) 
         self.region = Region.create(self.settings.region, self.streams.scene) 
         self.uav = UAV.create(self.settings.uav, self.settings.region, self.streams.scene)
+        user_region, user_rng = self.region, self.streams.scene
+        if self.settings.user.stationary:
+            # 固定布局不依赖采样进程首次拿到的回合编号。
+            user_rng = RandomStreams(seed, 0).scene
+            user_region = Region.create(self.settings.region, user_rng)
         self.ue = UE.create(
-            self.settings.user, self.settings.region, self.region, self.streams.scene,
+            self.settings.user, self.settings.region, user_region, user_rng,
         )
         self.arrival = ArrivalProcess(self.settings, self.region, self.streams)
         self.snapshot = self._make_snapshot(0)

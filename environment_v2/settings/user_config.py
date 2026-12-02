@@ -21,6 +21,7 @@ class UserConfig:
     transmit_power_w: float
     cpu_frequency_hz: float
     arrival_probability: float
+    stationary: bool = False
 
     @classmethod
     def from_toml(cls, path: str | Path) -> "UserConfig":

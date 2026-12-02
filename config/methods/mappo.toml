@@ -28,10 +28,26 @@ huber_delta = 10.0
 hidden_size = 64
 # 输入映射之后的隐藏层数。
 layer_N = 1
+# HGNN 传播层数，可选 1 或 2。
+hgnn_num_layers = 1
+# HGNN 是否按关系独立聚合并拼接融合。
+hgnn_relation_split = false
+# 分关系编码是否启用节点、通道ReLU及两层融合MLP。
+hgnn_relation_nonlinear = false
 # 动作输出层正交初始化增益。
 gain = 0.01
 # 飞行 actor 参数共享方式：shared、per_uav、shared_id。
 flight_actor = "shared"
+# 飞行编码方式，可选 mlp 或 hgnn。
+flight_encoder = "mlp"
+# 飞行超图更新每块的时隙数。
+flight_chunk_size = 512
+# 放置 actor 编码方式，可选 mlp 或 hgnn。
+placement_actor = "mlp"
+# 卸载 HGNN 打分头是否直连局部观测与完整任务特征。
+placement_direct_obs = false
+# critic 编码方式，可选 mlp 或 hgnn。
+critic = "mlp"
 # actor 看到的关联用户信息：full = 人数 + 重心 + 象限（32 维），quadrant = 人数 + 象限（30 维），count = 只有人数（26 维）。
 user_info = "full"
 # 飞行方式：actor（学习）或 follow（固定规则）。
@@ -55,3 +71,27 @@ evaluation_episodes = 10
 evaluation_interval = 10
 # PyTorch 的 CPU 计算线程数。
 training_threads = 8
+# PPO更新设备，可选cpu、cuda或cuda:卡号；采样始终使用CPU。
+device = "cuda"
+# 放置更新每块的任务数上限，HGNN保持整图边界。
+placement_chunk_size = 16384
+# HGNN Critic每块的时隙数。
+critic_chunk_size = 512
+
+[hypergraph]
+# 是否使用超边成员角色嵌入。
+use_role_embedding = true
+
+[hypergraph.hyperedges]
+# 是否使用 DAG 依赖超边。
+dag_dependency = true
+# 是否使用任务二阶邻域超边。
+k_neighborhood = true
+# 是否使用 UE 归属超边。
+ownership = true
+# 是否使用无线覆盖超边。
+coverage = true
+# 是否使用 UAV 服务超边。
+service = true
+# 是否使用 KaHyPar 划分超边。
+partition = true

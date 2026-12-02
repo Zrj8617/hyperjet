@@ -54,6 +54,8 @@ class UE:
                     break
         speeds = rng.uniform(0.0, 2.0 * config.mean_speed, config.count)
         headings = rng.uniform(0.0, 2.0 * np.pi, config.count)
+        if config.stationary:
+            speeds.fill(0.0)
         return cls(positions, speeds, headings)
 
     def move(#一个时间槽内用户移动一次
@@ -61,6 +63,8 @@ class UE:
         region: Region, rng: np.random.Generator
     ) -> None:
         """按高斯—马尔可夫模型移动一步，在地图边界镜像反弹。"""
+        if config.stationary:
+            return
         noise_scale = np.sqrt(1.0 - config.gm_alpha**2) #alpha控制惯性，表示速度变化程度
         self.speeds[:] = np.maximum(
             config.gm_alpha * self.speeds

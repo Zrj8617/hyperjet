@@ -1,6 +1,7 @@
 """把多个正式实验的评估曲线和训练健康度画在同一组图中。"""
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -49,6 +50,11 @@ def plot_series(axis, updates, mean, std, label, color, linestyle="-"):
         axis.fill_between(updates, mean - std, mean + std, alpha=0.16, color=color)
 
 
+def save_figure(figure, path):
+    """保存 PNG 图片。"""
+    figure.savefig(path, dpi=180)
+
+
 def add_baselines(axis, summaries, field):
     """增加四个固定评估基线的水平线。"""
     for name, values in summaries.items():
@@ -65,10 +71,27 @@ def save_evaluation(output, runs, baselines, field, ylabel, filename):
     add_baselines(axis, baselines, field)
     axis.set(xlabel="Update", ylabel=ylabel)
     axis.grid(alpha=0.25)
-    axis.legend(ncol=2, fontsize=8)
+    axis.legend(ncol=2, fontsize=8, loc="lower center", bbox_to_anchor=(0.5, 1.02))
     figure.tight_layout()
     path = output / "figures" / filename
-    figure.savefig(path, dpi=150)
+    save_figure(figure, path)
+    plt.close(figure)
+    return path
+
+
+def save_return(output, seed_rows):
+    """在同一张图上绘制各训练种子的原始回合回报。"""
+    figure, axis = plt.subplots(figsize=(8, 4.8))
+    for index, (seed, kinds) in enumerate(seed_rows.items()):
+        rows = kinds["update"]
+        axis.plot([row["update"] for row in rows], [row["episode_return"] for row in rows],
+                  color=f"C{index}", linewidth=1.0, label=seed)
+    axis.set(xlabel="Training update", ylabel="Mean training episode return", title=output.name)
+    axis.grid(alpha=0.25)
+    axis.legend()
+    figure.tight_layout()
+    path = output / "figures" / "training_return.png"
+    save_figure(figure, path)
     plt.close(figure)
     return path
 
@@ -89,7 +112,7 @@ def save_coverage(output, runs, baselines):
         axis.legend(fontsize=7)
     figure.tight_layout()
     path = output / "figures/evaluation_coverage.png"
-    figure.savefig(path, dpi=150)
+    save_figure(figure, path)
     plt.close(figure)
     return path
 
@@ -234,7 +257,7 @@ def save_health(output, runs):
     axes[1, 2].set(xlabel="Update", ylabel="Mean flight log_std")
     if not axes[1, 2].lines:
         axes[1, 2].text(
-            0.5, 0.5, "Fixed follow flight\\nlog_std: not applicable",
+            0.5, 0.5, "Fixed follow flight\nlog_std: not applicable",
             ha="center", va="center", transform=axes[1, 2].transAxes,
         )
     axes[2, 2].set(xlabel="Update", ylabel="Training return moving average")
@@ -244,7 +267,7 @@ def save_health(output, runs):
             axis.legend(fontsize=7)
     figure.tight_layout()
     path = output / "figures/training_health.png"
-    figure.savefig(path, dpi=150)
+    save_figure(figure, path)
     plt.close(figure)
     return path
 
@@ -294,11 +317,9 @@ def save_short_run(output, runs):
     memory_axis.legend(fontsize=8)
     figure.tight_layout()
     png_path = output / "figures/short_run_summary.png"
-    pdf_path = output / "figures/short_run_summary.pdf"
-    figure.savefig(png_path, dpi=180)
-    figure.savefig(pdf_path)
+    save_figure(figure, png_path)
     plt.close(figure)
-    return png_path, pdf_path
+    return (png_path,)
 
 
 def load_references(paths):
@@ -322,7 +343,8 @@ def save_convergence(output, runs, baselines):
     for column, (name, seed_rows) in enumerate(runs):
         convergence[name] = {}
         for index, (seed, kinds) in enumerate(seed_rows.items()):
-            color = f"C{index}"
+            color = f"C{column}"
+            linestyle = ("-", "--", ":")[index % 3]
             train_updates = np.asarray([row["update"] for row in kinds["update"]])
             train_delays = np.asarray([row["average_delay_s"] for row in kinds["update"]])
             axes[0, column].plot(
@@ -331,14 +353,16 @@ def save_convergence(output, runs, baselines):
             window = min(5, len(train_updates))
             smooth = moving_average(train_delays, window)
             axes[0, column].plot(
-                train_updates[window - 1:], smooth, color=color, linewidth=2, label=seed,
+                train_updates[window - 1:], smooth, color=color, linestyle=linestyle,
+                linewidth=2, label=seed,
             )
 
             evaluation = kinds["evaluation"]
             eval_updates = np.asarray([row["update"] for row in evaluation])
             eval_delays = np.asarray([row["average_delay_s"] for row in evaluation])
             axes[1, column].plot(
-                eval_updates, eval_delays, color=color, marker="o", markersize=4, label=seed,
+                eval_updates, eval_delays, color=color, linestyle=linestyle,
+                marker="o", markersize=4, label=seed,
             )
 
             slope = (
@@ -394,7 +418,7 @@ def save_convergence(output, runs, baselines):
     axes[1, 0].set_ylabel("Evaluation average delay / s")
     figure.tight_layout()
     path = output / "figures/convergence.png"
-    figure.savefig(path, dpi=150)
+    save_figure(figure, path)
     plt.close(figure)
     return path, convergence
 
@@ -441,9 +465,121 @@ def save_segments(output, paths):
     figure.legend(handles, labels, loc="lower center", ncol=4, fontsize=8)
     figure.tight_layout(rect=(0, 0.08, 1, 1))
     path = output / "figures/segments.png"
-    figure.savefig(path, dpi=150)
+    save_figure(figure, path)
     plt.close(figure)
     return path
+
+
+def save_matched(output, pairs):
+    """逐折扣因子比较联合学习与固定 follow 的放置学习。"""
+    figure, axes = plt.subplots(1, len(pairs), figsize=(15, 4.8), squeeze=False)
+    for index, (gamma, joint_rows, placement_rows) in enumerate(pairs):
+        axis = axes[0, index]
+        for rows, label, style in (
+            (joint_rows, "Joint learning", "-"),
+            (placement_rows, "Fixed follow, placement learning", "--"),
+        ):
+            if not rows:
+                continue
+            updates, mean, std = aggregate(rows, "evaluation", "average_delay_s")
+            label += f" (n={len(rows)} train seeds)"
+            plot_series(axis, updates, mean, std, label, f"C{index}", style)
+        axis.set(title=f"gamma={gamma}", xlabel="Update", ylabel="Evaluation delay / s")
+        if len(placement_rows) != 3:
+            axis.set_title(f"gamma={gamma}\nS2 seed10/11: missing approved source", fontsize=10)
+        axis.grid(alpha=0.25)
+        axis.legend(fontsize=8, loc="upper right")
+    figure.tight_layout()
+    path = output / "figures/matched_gamma_delay.png"
+    save_figure(figure, path)
+    plt.close(figure)
+    return path
+
+
+def save_flight(output, paths, train_seed=10, episode=0):
+    """用最终重放记录绘制代表回合轨迹和逐时隙实际速度。"""
+    trajectory_figure, trajectory_axes = plt.subplots(1, len(paths), figsize=(16, 5.5), squeeze=False)
+    speed_figure, speed_axes = plt.subplots(len(paths), 1, figsize=(13, 9), squeeze=False, sharex=True)
+    speed_rows, sources = [], []
+    for column, path in enumerate(paths):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        selected = next(row for row in data["summaries"]
+                        if f"_seed{train_seed}_checkpoint_0200" in row["checkpoint"])
+        run = Path(__file__).resolve().parents[2] / "output/runs" / data["name"]
+        with (run / f"seed{train_seed}/metrics.jsonl").open(encoding="utf-8") as stream:
+            config = next(json.loads(line) for line in stream if '"configuration"' in line)
+        duration = config["environment"]["scheduling"]["slot_duration_s"]
+        slot_count = config["environment"]["scheduling"]["arrival_slots"]
+        side_length = config["environment"]["region"]["side_length_m"]
+        records = []
+        with Path(data["raw_records"]).open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row["checkpoint"] == selected["checkpoint"] and row["episode"] == episode:
+                    records.append(row)
+                    if len(records) == slot_count:
+                        break
+        records.sort(key=lambda row: row["slot"])
+        if [row["slot"] for row in records] != list(range(slot_count)):
+            raise ValueError(f"{data['name']} seed{train_seed} episode{episode} 时隙记录不完整")
+        axis = trajectory_axes[0, column]
+        speed_axis = speed_axes[column, 0]
+        for center in selected["hotspots"]["centers"]:
+            axis.add_patch(plt.Circle(center, selected["hotspots"]["radius_m"],
+                                      facecolor="tab:orange", edgecolor="tab:orange",
+                                      alpha=0.12, linestyle="--"))
+            axis.scatter(*center, color="tab:orange", marker="+", s=45)
+        for uav in range(config["environment"]["uav"]["count"]):
+            before = np.asarray([row["uavs"][uav]["position"] for row in records])
+            after = np.asarray([row["uavs"][uav]["position_after"] for row in records])
+            positions = np.vstack((before[0], after))
+            speeds = np.linalg.norm(after - before, axis=1) / duration
+            color = f"C{uav}"
+            axis.plot(positions[:, 0], positions[:, 1], color=color, label=f"UAV {uav}", linewidth=1.4)
+            axis.scatter(*positions[0], color=color, marker="o", s=40, zorder=3)
+            axis.scatter(*positions[-1], color=color, marker="X", s=55, zorder=3)
+            for slot in range(0, slot_count, 40):
+                axis.annotate("", xy=positions[slot + 1], xytext=positions[slot],
+                              arrowprops=dict(arrowstyle="->", color=color, lw=1.5))
+            speed_axis.plot([row["slot"] for row in records], speeds, color=color,
+                            label=f"UAV {uav}", linewidth=1.0, alpha=0.85)
+            speed_rows.extend(dict(experiment=data["name"], train_seed=train_seed,
+                                   evaluation_seed=1, episode=episode, slot=row["slot"],
+                                   uav=uav, speed_mps=float(speed))
+                              for row, speed in zip(records, speeds))
+        gamma = config["method"]["gamma"]
+        mode = "Joint" if config["method"]["placement"] == "actor" else "Flight actor + per-UAV HEFT"
+        axis.set(title=f"{mode}, gamma={gamma}", xlim=(0, side_length), ylim=(0, side_length),
+                 xlabel="x / m", ylabel="y / m", aspect="equal")
+        axis.grid(alpha=0.2)
+        speed_axis.set(title=f"{mode}, gamma={gamma}", ylabel="Speed / (m/s)",
+                       xlim=(0, slot_count - 1), ylim=(-0.5, np.sqrt(2) * config["environment"]["uav"]["max_speed"] + 0.5))
+        speed_axis.grid(alpha=0.2)
+        sources.append(dict(experiment=data["name"], checkpoint=selected["checkpoint"],
+                            raw_records=data["raw_records"], config=str(run / f"seed{train_seed}/metrics.jsonl")))
+    handles, labels = trajectory_axes[0, 0].get_legend_handles_labels()
+    trajectory_figure.legend(handles, labels, loc="lower center", ncol=5)
+    trajectory_figure.suptitle(f"Final checkpoint | train seed {train_seed}, eval seed 1, episode {episode}\nCircle: start; X: end; shaded circles: hotspots", fontsize=11)
+    trajectory_figure.tight_layout(rect=(0, 0.14, 1, 0.90))
+    speed_axes[-1, 0].set_xlabel("Slot (0-based)")
+    speed_figure.legend(handles, labels, loc="lower center", ncol=5)
+    speed_figure.suptitle(f"Actual displacement / slot duration | train seed {train_seed}, eval seed 1, episode {episode}", fontsize=11)
+    speed_figure.tight_layout(rect=(0, 0.05, 1, 0.96))
+    (output / "figures").mkdir(parents=True, exist_ok=True)
+    figure_paths = [output / "figures/trajectory.png", output / "figures/speed.png"]
+    for figure, figure_path in zip((trajectory_figure, speed_figure), figure_paths):
+        save_figure(figure, figure_path)
+        plt.close(figure)
+    with (output / "speed.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(speed_rows[0]))
+        writer.writeheader()
+        writer.writerows(speed_rows)
+    (output / "flight_plot.json").write_text(json.dumps(dict(
+        sources=sources, train_seed=train_seed, evaluation_seed=1, episode=episode,
+        speed_definition="horizontal actual displacement / saved slot_duration_s; no smoothing",
+        figures=[str(p) for p in figure_paths],
+    ), ensure_ascii=False, indent=2), encoding="utf-8")
+    return figure_paths
 
 
 def main():

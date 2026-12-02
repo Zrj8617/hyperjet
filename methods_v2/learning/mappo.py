@@ -20,6 +20,22 @@ def huber_loss(error, delta):
     return a * error ** 2 / 2 + b * delta * (abs(error) - delta / 2)
 
 
+def _scalar(value):
+    """CPU沿用原标量统计，GPU诊断延迟到整批更新后读取。"""
+    return value.detach() if value.is_cuda else value.item()
+
+
+def _move_batch(value, device):
+    """在多轮更新之前一次搬运整批及预拼图张量。"""
+    if torch.is_tensor(value):
+        return value.pin_memory().to(device, non_blocking=True)
+    if isinstance(value, dict):
+        return {name: _move_batch(item, device) for name, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(_move_batch(item, device) for item in value)
+    return value
+
+
 class MAPPO:
     """管理单 actor 或双 actor 的裁剪 PPO 更新。"""
 
@@ -27,8 +43,15 @@ class MAPPO:
         """创建 actor、critic 优化器和价值归一化器。"""
         self.policy, self.args = policy, args
         self.joint = getattr(policy, "joint", False)
-        self.placement_chunk_size = getattr(args, "placement_chunk_size", 65536)
+        self.placement_chunk_size = getattr(args, "placement_chunk_size", 16384)
+        self.critic_chunk_size = getattr(args, "critic_chunk_size", 512)
         self.value_normalizer = ValueNorm(1)
+        self.device = torch.device(getattr(args, "device", "cpu"))
+        self._gpu_active = False
+        self._events = []
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
 
         if self.joint:
             self.flight_optimizer = torch.optim.Adam(
@@ -50,6 +73,37 @@ class MAPPO:
             eps=args.opti_eps, weight_decay=args.weight_decay,
         )
 
+    def _move_models(self, device):
+        models = ([self.policy.flight_actor, self.policy.placement_actor] if self.joint
+                  else [self.policy.actor])
+        optimizers = ([self.flight_optimizer, self.placement_optimizer] if self.joint
+                      else [self.actor_optimizer])
+        for model in (*models, self.policy.critic, self.value_normalizer):
+            model.to(device)
+        for optimizer in (*optimizers, self.critic_optimizer):
+            if device.type == "cuda":
+                for group in optimizer.param_groups:
+                    group["foreach"] = False
+            for state in optimizer.state.values():
+                for name, value in state.items():
+                    if torch.is_tensor(value) and name != "step":
+                        state[name] = value.to(device)
+
+    def _start_timer(self):
+        if not self._gpu_active:
+            return perf_counter()
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def _stop_timer(self, started, stage):
+        if not self._gpu_active:
+            return perf_counter() - started
+        ended = torch.cuda.Event(enable_timing=True)
+        ended.record()
+        self._events.append((stage, started, ended))
+        return 0.0
+
     def cal_value_loss(self, values, predictions, returns):
         """每个 minibatch 更新一次 ValueNorm，并计算裁剪价值损失。"""
         clipped = predictions + (values - predictions).clamp(
@@ -62,61 +116,166 @@ class MAPPO:
             huber_loss(targets - clipped, self.args.huber_delta),
         ).mean()
 
-    def ppo_update_full(self, batch):
-        """对完整 actor batch 更新策略，并更新一次集中式 critic。"""
-        forward_started = perf_counter()
-        values, log_probs, entropy = self.policy.evaluate_actions(batch)
-        log_ratio = log_probs - batch["log_probs"]
-        ratios = torch.exp(log_ratio)
-        surr1 = ratios * batch["advantages"]
-        surr2 = ratios.clamp(
-            1.0 - self.args.clip_param, 1.0 + self.args.clip_param,
-        ) * batch["advantages"]
-        policy_loss = -torch.min(surr1, surr2).sum(dim=-1, keepdim=True).mean()
-        forward_s = perf_counter() - forward_started
-        forward_memory = process_memory()
-
-        self.actor_optimizer.zero_grad()
-        backward_started = perf_counter()
-        (policy_loss - entropy * self.args.entropy_coef).backward()
-        backward_s = perf_counter() - backward_started
-        backward_memory = process_memory()
-
-        optimizer_started = perf_counter()
-        actor_norm = nn.utils.clip_grad_norm_(
-            self.policy.actor.parameters(), self.args.max_grad_norm,
-        )
-        self.actor_optimizer.step()
-        optimizer_s = perf_counter() - optimizer_started
-        optimizer_memory = process_memory()
-
-        value_forward_started = perf_counter()
-        value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
-        forward_s += perf_counter() - value_forward_started
-        value_forward_memory = process_memory()
-
+    def update_graph_critic(self, batch):
+        """每批更新一次 ValueNorm，按时隙分块累积价值梯度并统一更新。"""
+        started = self._start_timer()
+        returns = batch["returns"]
+        self.value_normalizer.update(returns)
+        targets = self.value_normalizer.normalize(returns)
+        total = len(returns)
+        value_loss = targets.new_zeros(())
+        profile = dict(forward_s=self._stop_timer(started, "forward"), backward_s=0.0, optimizer_s=0.0)
+        memory = process_memory()
+        for stage in ("forward", "backward", "optimizer"):
+            profile[stage + "_memory"] = dict(memory)
         self.critic_optimizer.zero_grad()
-        critic_backward_started = perf_counter()
-        (value_loss * self.args.value_loss_coef).backward()
-        backward_s += perf_counter() - critic_backward_started
-        critic_backward_memory = process_memory()
-
-        critic_optimizer_started = perf_counter()
+        for start in range(0, total, self.critic_chunk_size):
+            end = min(start + self.critic_chunk_size, total)
+            started = self._start_timer()
+            values = self.policy.evaluate_values(batch, start, end)
+            predictions = batch["value_preds"][start:end]
+            clipped = predictions + (values - predictions).clamp(
+                -self.args.clip_param, self.args.clip_param,
+            )
+            loss = torch.max(
+                huber_loss(targets[start:end] - values, self.args.huber_delta),
+                huber_loss(targets[start:end] - clipped, self.args.huber_delta),
+            ).sum() / total
+            profile["forward_s"] += self._stop_timer(started, "forward")
+            memory = process_memory()
+            for key in memory:
+                profile["forward_memory"][key] = max(profile["forward_memory"][key], memory[key])
+            started = self._start_timer()
+            (loss * self.args.value_loss_coef).backward()
+            profile["backward_s"] += self._stop_timer(started, "backward")
+            memory = process_memory()
+            for key in memory:
+                profile["backward_memory"][key] = max(profile["backward_memory"][key], memory[key])
+            value_loss += loss.detach()
+            del values, predictions, clipped, loss
+        started = self._start_timer()
         critic_norm = nn.utils.clip_grad_norm_(
             self.policy.critic.parameters(), self.args.max_grad_norm,
         )
         self.critic_optimizer.step()
-        optimizer_s += perf_counter() - critic_optimizer_started
-        critic_optimizer_memory = process_memory()
+        profile["optimizer_s"] = self._stop_timer(started, "optimizer")
+        profile["optimizer_memory"] = process_memory()
+        return value_loss, critic_norm, profile
+
+    def update_flight_actor(self, batch):
+        """按时隙块累积飞行梯度，按全部 UAV 动作数归一化。"""
+        actor = self.policy.flight_actor if self.joint else self.policy.actor
+        optimizer = self.flight_optimizer if self.joint else self.actor_optimizer
+        old = batch["flight_log_probs" if self.joint else "log_probs"]
+        advantages = batch["flight_advantages" if self.joint else "advantages"]
+        total = len(old)
+        loss_total = entropy_total = kl_total = clip_total = 0.0
+        profile = dict(forward_s=0.0, backward_s=0.0, optimizer_s=0.0)
+        memory = process_memory()
+        for name in ("forward", "backward", "optimizer"):
+            profile[name + "_memory"] = dict(memory)
+        optimizer.zero_grad()
+        for start, end in batch["flight_chunks"]:
+            started = self._start_timer()
+            log_probs, entropies = self.policy.evaluate_flight_chunk(batch, start, end)
+            log_ratio = log_probs - old[start:end]
+            ratios = log_ratio.exp()
+            loss = -torch.min(ratios * advantages[start:end], ratios.clamp(
+                1 - self.args.clip_param, 1 + self.args.clip_param,
+            ) * advantages[start:end]).sum() / total
+            entropy = entropies.sum() / total
+            profile["forward_s"] += self._stop_timer(started, "forward")
+            started = self._start_timer()
+            (loss - self.args.entropy_coef * entropy).backward()
+            profile["backward_s"] += self._stop_timer(started, "backward")
+            loss_total += _scalar(loss)
+            entropy_total += _scalar(entropy)
+            kl_total += _scalar(((ratios - 1) - log_ratio).sum() / total)
+            clip_total += _scalar(((ratios - 1).abs() > self.args.clip_param).float().sum() / total)
+            memory = process_memory()
+            for stage in ("forward", "backward"):
+                for key in memory:
+                    profile[stage + "_memory"][key] = max(profile[stage + "_memory"][key], memory[key])
+            del log_probs, entropies, log_ratio, ratios, loss, entropy
+        started = self._start_timer()
+        norm = nn.utils.clip_grad_norm_(actor.parameters(), self.args.max_grad_norm)
+        optimizer.step()
+        profile["optimizer_s"] = self._stop_timer(started, "optimizer")
+        profile["optimizer_memory"] = process_memory()
+        return loss_total, entropy_total, kl_total, clip_total, norm, profile
+
+    def ppo_update_full(self, batch):
+        """对完整 actor batch 更新策略，并更新一次集中式 critic。"""
+        flight_stats = None
+        if self.policy.flight_encoder == "hgnn":
+            values = None if self.policy.critic_mode == "hgnn" else self.policy.critic(batch["states"])
+            policy_loss, entropy, kl, clip, actor_norm, timing = self.update_flight_actor(batch)
+            flight_stats = kl, clip
+            forward_s, backward_s, optimizer_s = (timing[k + "_s"] for k in ("forward", "backward", "optimizer"))
+            forward_memory, backward_memory, optimizer_memory = (timing[k + "_memory"] for k in ("forward", "backward", "optimizer"))
+        else:
+            forward_started = self._start_timer()
+            values, log_probs, entropy = self.policy.evaluate_actions(batch)
+            log_ratio = log_probs - batch["log_probs"]
+            ratios = torch.exp(log_ratio)
+            surr1 = ratios * batch["advantages"]
+            surr2 = ratios.clamp(
+                1.0 - self.args.clip_param, 1.0 + self.args.clip_param,
+            ) * batch["advantages"]
+            policy_loss = -torch.min(surr1, surr2).sum(dim=-1, keepdim=True).mean()
+            forward_s = self._stop_timer(forward_started, "forward")
+            forward_memory = process_memory()
+
+            self.actor_optimizer.zero_grad()
+            backward_started = self._start_timer()
+            (policy_loss - entropy * self.args.entropy_coef).backward()
+            backward_s = self._stop_timer(backward_started, "backward")
+            backward_memory = process_memory()
+
+            optimizer_started = self._start_timer()
+            actor_norm = nn.utils.clip_grad_norm_(
+                self.policy.actor.parameters(), self.args.max_grad_norm,
+            )
+            self.actor_optimizer.step()
+            optimizer_s = self._stop_timer(optimizer_started, "optimizer")
+            optimizer_memory = process_memory()
+
+        if "global_graphs" in batch:
+            value_loss, critic_norm, critic_profile = self.update_graph_critic(batch)
+            forward_s += critic_profile["forward_s"]
+            backward_s += critic_profile["backward_s"]
+            optimizer_s += critic_profile["optimizer_s"]
+            value_forward_memory = critic_profile["forward_memory"]
+            critic_backward_memory = critic_profile["backward_memory"]
+            critic_optimizer_memory = critic_profile["optimizer_memory"]
+        else:
+            value_forward_started = self._start_timer()
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            forward_s += self._stop_timer(value_forward_started, "forward")
+            value_forward_memory = process_memory()
+
+            self.critic_optimizer.zero_grad()
+            critic_backward_started = self._start_timer()
+            (value_loss * self.args.value_loss_coef).backward()
+            backward_s += self._stop_timer(critic_backward_started, "backward")
+            critic_backward_memory = process_memory()
+
+            critic_optimizer_started = self._start_timer()
+            critic_norm = nn.utils.clip_grad_norm_(
+                self.policy.critic.parameters(), self.args.max_grad_norm,
+            )
+            self.critic_optimizer.step()
+            optimizer_s += self._stop_timer(critic_optimizer_started, "optimizer")
+            critic_optimizer_memory = process_memory()
 
         losses = dict(
-            value_loss=value_loss.item(),
-            policy_loss=policy_loss.item(),
-            entropy=entropy.item(),
-            approx_kl=((ratios - 1) - log_ratio).mean().item(),
-            clip_fraction=((ratios - 1).abs() > self.args.clip_param).float().mean().item(),
-            actor_grad_norm=actor_norm.item(),
-            critic_grad_norm=critic_norm.item(),
+            value_loss=_scalar(value_loss),
+            policy_loss=_scalar(policy_loss),
+            entropy=_scalar(entropy),
+            approx_kl=flight_stats[0] if flight_stats is not None else _scalar(((ratios - 1) - log_ratio).mean()),
+            clip_fraction=flight_stats[1] if flight_stats is not None else _scalar(((ratios - 1).abs() > self.args.clip_param).float().mean()),
+            actor_grad_norm=_scalar(actor_norm),
+            critic_grad_norm=_scalar(critic_norm),
         )
         profile = dict(
             forward_s=forward_s,
@@ -143,10 +302,15 @@ class MAPPO:
         peak_rss_mb = initial_memory["peak_rss_mb"]
 
         self.actor_optimizer.zero_grad()
-        for start in range(0, total_tasks, self.placement_chunk_size):
-            end = min(start + self.placement_chunk_size, total_tasks)
-            forward_started = perf_counter()
-            log_probs, entropies = self.policy.evaluate_placement_chunk(batch, start, end)
+        chunks = batch.get("placement_chunks", [
+            (None, None, start, min(start + self.placement_chunk_size, total_tasks))
+            for start in range(0, total_tasks, self.placement_chunk_size)
+        ])
+        for graph_start, graph_end, start, end in chunks:
+            forward_started = self._start_timer()
+            log_probs, entropies = self.policy.evaluate_placement_chunk(
+                batch, start, end, graph_start, graph_end,
+            )
             log_ratio = log_probs - batch["log_probs"][start:end]
             ratios = torch.exp(log_ratio)
             advantages = batch["advantages"][start:end]
@@ -156,71 +320,80 @@ class MAPPO:
             ) * advantages
             policy_loss = -torch.min(surr1, surr2).sum() / total_tasks
             entropy = entropies.sum() / total_tasks
-            forward_s += perf_counter() - forward_started
+            forward_s += self._stop_timer(forward_started, "forward")
             memory = process_memory()
             forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
             peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-            backward_started = perf_counter()
+            backward_started = self._start_timer()
             (policy_loss - entropy * self.args.entropy_coef).backward()
-            backward_s += perf_counter() - backward_started
+            backward_s += self._stop_timer(backward_started, "backward")
             memory = process_memory()
             backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
             peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-            policy_loss_total += policy_loss.item()
-            entropy_total += entropy.item()
-            approx_kl_total += (((ratios - 1) - log_ratio).sum() / total_tasks).item()
-            clip_fraction_total += (
-                ((ratios - 1).abs() > self.args.clip_param).float().sum() / total_tasks
-            ).item()
+            policy_loss_total += _scalar(policy_loss)
+            entropy_total += _scalar(entropy)
+            approx_kl_total += _scalar(((ratios - 1) - log_ratio).sum() / total_tasks)
+            clip_fraction_total += _scalar(((ratios - 1).abs() > self.args.clip_param).float().sum() / total_tasks)
             del log_probs, entropies, log_ratio, ratios, advantages
             del surr1, surr2, policy_loss, entropy
 
-        optimizer_started = perf_counter()
+        optimizer_started = self._start_timer()
         actor_norm = nn.utils.clip_grad_norm_(
             self.policy.actor.parameters(), self.args.max_grad_norm,
         )
         self.actor_optimizer.step()
-        optimizer_s += perf_counter() - optimizer_started
+        optimizer_s += self._stop_timer(optimizer_started, "optimizer")
         memory = process_memory()
         optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
         peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        value_forward_started = perf_counter()
-        values = self.policy.critic(batch["states"])
-        value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
-        forward_s += perf_counter() - value_forward_started
-        memory = process_memory()
-        forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+        if "global_graphs" in batch:
+            value_loss, critic_norm, critic_profile = self.update_graph_critic(batch)
+            forward_s += critic_profile["forward_s"]
+            backward_s += critic_profile["backward_s"]
+            optimizer_s += critic_profile["optimizer_s"]
+            forward_rss_mb = max(forward_rss_mb, critic_profile["forward_memory"]["rss_mb"])
+            backward_rss_mb = max(backward_rss_mb, critic_profile["backward_memory"]["rss_mb"])
+            optimizer_rss_mb = max(optimizer_rss_mb, critic_profile["optimizer_memory"]["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, *(critic_profile[stage + "_memory"]["peak_rss_mb"]
+                                           for stage in ("forward", "backward", "optimizer")))
+        else:
+            value_forward_started = self._start_timer()
+            values = self.policy.critic(batch["states"])
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            forward_s += self._stop_timer(value_forward_started, "forward")
+            memory = process_memory()
+            forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        self.critic_optimizer.zero_grad()
-        backward_started = perf_counter()
-        (value_loss * self.args.value_loss_coef).backward()
-        backward_s += perf_counter() - backward_started
-        memory = process_memory()
-        backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            self.critic_optimizer.zero_grad()
+            backward_started = self._start_timer()
+            (value_loss * self.args.value_loss_coef).backward()
+            backward_s += self._stop_timer(backward_started, "backward")
+            memory = process_memory()
+            backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        optimizer_started = perf_counter()
-        critic_norm = nn.utils.clip_grad_norm_(
-            self.policy.critic.parameters(), self.args.max_grad_norm,
-        )
-        self.critic_optimizer.step()
-        optimizer_s += perf_counter() - optimizer_started
-        memory = process_memory()
-        optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            optimizer_started = self._start_timer()
+            critic_norm = nn.utils.clip_grad_norm_(
+                self.policy.critic.parameters(), self.args.max_grad_norm,
+            )
+            self.critic_optimizer.step()
+            optimizer_s += self._stop_timer(optimizer_started, "optimizer")
+            memory = process_memory()
+            optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
         losses = dict(
-            value_loss=value_loss.item(),
+            value_loss=_scalar(value_loss),
             policy_loss=policy_loss_total,
             entropy=entropy_total,
             approx_kl=approx_kl_total,
             clip_fraction=clip_fraction_total,
-            actor_grad_norm=actor_norm.item(),
-            critic_grad_norm=critic_norm.item(),
+            actor_grad_norm=_scalar(actor_norm),
+            critic_grad_norm=_scalar(critic_norm),
         )
         profile = dict(
             forward_s=forward_s,
@@ -240,40 +413,49 @@ class MAPPO:
         forward_rss_mb = backward_rss_mb = optimizer_rss_mb = initial_memory["rss_mb"]
         peak_rss_mb = initial_memory["peak_rss_mb"]
 
-        # 飞行 actor 使用完整 UAV batch 更新。
-        forward_started = perf_counter()
-        values, flight_log_probs, flight_entropy = self.policy.evaluate_actions(batch)
-        flight_log_ratio = flight_log_probs - batch["flight_log_probs"]
-        flight_ratios = torch.exp(flight_log_ratio)
-        flight_surr1 = flight_ratios * batch["flight_advantages"]
-        flight_surr2 = flight_ratios.clamp(
-            1.0 - self.args.clip_param, 1.0 + self.args.clip_param,
-        ) * batch["flight_advantages"]
-        flight_policy_loss = -torch.min(
-            flight_surr1, flight_surr2,
-        ).sum(dim=-1, keepdim=True).mean()
-        forward_s += perf_counter() - forward_started
-        memory = process_memory()
-        forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+        flight_stats = None
+        if self.policy.flight_encoder == "hgnn":
+            values = None if self.policy.critic_mode == "hgnn" else self.policy.critic(batch["states"])
+            flight_policy_loss, flight_entropy, kl, clip, flight_norm, timing = self.update_flight_actor(batch)
+            flight_stats = kl, clip
+            forward_s, backward_s, optimizer_s = (timing[k + "_s"] for k in ("forward", "backward", "optimizer"))
+            forward_rss_mb, backward_rss_mb, optimizer_rss_mb = (timing[k + "_memory"]["rss_mb"] for k in ("forward", "backward", "optimizer"))
+            peak_rss_mb = max(timing[k + "_memory"]["peak_rss_mb"] for k in ("forward", "backward", "optimizer"))
+        else:
+            # 飞行 actor 使用完整 UAV batch 更新。
+            forward_started = self._start_timer()
+            values, flight_log_probs, flight_entropy = self.policy.evaluate_actions(batch)
+            flight_log_ratio = flight_log_probs - batch["flight_log_probs"]
+            flight_ratios = torch.exp(flight_log_ratio)
+            flight_surr1 = flight_ratios * batch["flight_advantages"]
+            flight_surr2 = flight_ratios.clamp(
+                1.0 - self.args.clip_param, 1.0 + self.args.clip_param,
+            ) * batch["flight_advantages"]
+            flight_policy_loss = -torch.min(
+                flight_surr1, flight_surr2,
+            ).sum(dim=-1, keepdim=True).mean()
+            forward_s += self._stop_timer(forward_started, "forward")
+            memory = process_memory()
+            forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        self.flight_optimizer.zero_grad()
-        backward_started = perf_counter()
-        (flight_policy_loss - flight_entropy * self.args.entropy_coef).backward()
-        backward_s += perf_counter() - backward_started
-        memory = process_memory()
-        backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            self.flight_optimizer.zero_grad()
+            backward_started = self._start_timer()
+            (flight_policy_loss - flight_entropy * self.args.entropy_coef).backward()
+            backward_s += self._stop_timer(backward_started, "backward")
+            memory = process_memory()
+            backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        optimizer_started = perf_counter()
-        flight_norm = nn.utils.clip_grad_norm_(
-            self.policy.flight_actor.parameters(), self.args.max_grad_norm,
-        )
-        self.flight_optimizer.step()
-        optimizer_s += perf_counter() - optimizer_started
-        memory = process_memory()
-        optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            optimizer_started = self._start_timer()
+            flight_norm = nn.utils.clip_grad_norm_(
+                self.policy.flight_actor.parameters(), self.args.max_grad_norm,
+            )
+            self.flight_optimizer.step()
+            optimizer_s += self._stop_timer(optimizer_started, "optimizer")
+            memory = process_memory()
+            optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
         # 放置 actor 按任务数分块累积梯度，整个 minibatch 只更新一次。
         total_tasks = len(batch["placements"])
@@ -284,10 +466,15 @@ class MAPPO:
         placement_norm = 0.0
 
         self.placement_optimizer.zero_grad()
-        for start in range(0, total_tasks, self.placement_chunk_size):
-            end = min(start + self.placement_chunk_size, total_tasks)
-            forward_started = perf_counter()
-            log_probs, entropies = self.policy.evaluate_placement_chunk(batch, start, end)
+        chunks = batch.get("placement_chunks", [
+            (None, None, start, min(start + self.placement_chunk_size, total_tasks))
+            for start in range(0, total_tasks, self.placement_chunk_size)
+        ])
+        for graph_start, graph_end, start, end in chunks:
+            forward_started = self._start_timer()
+            log_probs, entropies = self.policy.evaluate_placement_chunk(
+                batch, start, end, graph_start, graph_end,
+            )
             log_ratio = log_probs - batch["placement_log_probs"][start:end]
             ratios = torch.exp(log_ratio)
             advantages = batch["placement_advantages"][start:end]
@@ -297,82 +484,91 @@ class MAPPO:
             ) * advantages
             chunk_policy_loss = -torch.min(surr1, surr2).sum() / total_tasks
             chunk_entropy = entropies.sum() / total_tasks
-            forward_s += perf_counter() - forward_started
+            forward_s += self._stop_timer(forward_started, "forward")
             memory = process_memory()
             forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
             peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-            backward_started = perf_counter()
+            backward_started = self._start_timer()
             (chunk_policy_loss - chunk_entropy * self.args.entropy_coef).backward()
-            backward_s += perf_counter() - backward_started
+            backward_s += self._stop_timer(backward_started, "backward")
             memory = process_memory()
             backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
             peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-            placement_policy_loss += chunk_policy_loss.item()
-            placement_entropy += chunk_entropy.item()
+            placement_policy_loss += _scalar(chunk_policy_loss)
+            placement_entropy += _scalar(chunk_entropy)
             placement_approx_kl += (
-                (((ratios - 1) - log_ratio).sum() / total_tasks).item()
+                _scalar(((ratios - 1) - log_ratio).sum() / total_tasks)
             )
-            placement_clip_fraction += (
-                ((ratios - 1).abs() > self.args.clip_param).float().sum() / total_tasks
-            ).item()
+            placement_clip_fraction += _scalar(((ratios - 1).abs() > self.args.clip_param).float().sum() / total_tasks)
             del log_probs, entropies, log_ratio, ratios, advantages
             del surr1, surr2, chunk_policy_loss, chunk_entropy
 
         if total_tasks > 0:
-            optimizer_started = perf_counter()
-            placement_norm = nn.utils.clip_grad_norm_(
+            optimizer_started = self._start_timer()
+            placement_norm = _scalar(nn.utils.clip_grad_norm_(
                 self.policy.placement_actor.parameters(), self.args.max_grad_norm,
-            ).item()
+            ))
             self.placement_optimizer.step()
-            optimizer_s += perf_counter() - optimizer_started
+            optimizer_s += self._stop_timer(optimizer_started, "optimizer")
             memory = process_memory()
             optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
             peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
         # 两个 actor 更新完成后，团队价值只计算、反向传播和更新一次。
-        value_forward_started = perf_counter()
-        value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
-        forward_s += perf_counter() - value_forward_started
-        memory = process_memory()
-        forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+        if "global_graphs" in batch:
+            value_loss, critic_norm, critic_profile = self.update_graph_critic(batch)
+            forward_s += critic_profile["forward_s"]
+            backward_s += critic_profile["backward_s"]
+            optimizer_s += critic_profile["optimizer_s"]
+            forward_rss_mb = max(forward_rss_mb, critic_profile["forward_memory"]["rss_mb"])
+            backward_rss_mb = max(backward_rss_mb, critic_profile["backward_memory"]["rss_mb"])
+            optimizer_rss_mb = max(optimizer_rss_mb, critic_profile["optimizer_memory"]["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, *(critic_profile[stage + "_memory"]["peak_rss_mb"]
+                                           for stage in ("forward", "backward", "optimizer")))
+        else:
+            value_forward_started = self._start_timer()
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            forward_s += self._stop_timer(value_forward_started, "forward")
+            memory = process_memory()
+            forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        self.critic_optimizer.zero_grad()
-        backward_started = perf_counter()
-        (value_loss * self.args.value_loss_coef).backward()
-        backward_s += perf_counter() - backward_started
-        memory = process_memory()
-        backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            self.critic_optimizer.zero_grad()
+            backward_started = self._start_timer()
+            (value_loss * self.args.value_loss_coef).backward()
+            backward_s += self._stop_timer(backward_started, "backward")
+            memory = process_memory()
+            backward_rss_mb = max(backward_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
-        optimizer_started = perf_counter()
-        critic_norm = nn.utils.clip_grad_norm_(
-            self.policy.critic.parameters(), self.args.max_grad_norm,
-        )
-        self.critic_optimizer.step()
-        optimizer_s += perf_counter() - optimizer_started
-        memory = process_memory()
-        optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
-        peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
+            optimizer_started = self._start_timer()
+            critic_norm = nn.utils.clip_grad_norm_(
+                self.policy.critic.parameters(), self.args.max_grad_norm,
+            )
+            self.critic_optimizer.step()
+            optimizer_s += self._stop_timer(optimizer_started, "optimizer")
+            memory = process_memory()
+            optimizer_rss_mb = max(optimizer_rss_mb, memory["rss_mb"])
+            peak_rss_mb = max(peak_rss_mb, memory["peak_rss_mb"])
 
         losses = dict(
-            value_loss=value_loss.item(),
-            flight_policy_loss=flight_policy_loss.item(),
-            flight_entropy=flight_entropy.item(),
-            flight_approx_kl=((flight_ratios - 1) - flight_log_ratio).mean().item(),
-            flight_clip_fraction=(
+            value_loss=_scalar(value_loss),
+            flight_policy_loss=_scalar(flight_policy_loss),
+            flight_entropy=_scalar(flight_entropy),
+            flight_approx_kl=flight_stats[0] if flight_stats is not None else _scalar(((flight_ratios - 1) - flight_log_ratio).mean()),
+            flight_clip_fraction=flight_stats[1] if flight_stats is not None else _scalar((
                 (flight_ratios - 1).abs() > self.args.clip_param
-            ).float().mean().item(),
-            flight_grad_norm=flight_norm.item(),
+            ).float().mean()),
+            flight_grad_norm=_scalar(flight_norm),
             placement_policy_loss=placement_policy_loss,
             placement_entropy=placement_entropy,
             placement_approx_kl=placement_approx_kl,
             placement_clip_fraction=placement_clip_fraction,
             placement_grad_norm=placement_norm,
             placement_update_skipped=float(total_tasks == 0),
-            critic_grad_norm=critic_norm.item(),
+            critic_grad_norm=_scalar(critic_norm),
         )
         profile = dict(
             forward_s=forward_s,
@@ -419,6 +615,9 @@ class MAPPO:
         sample_count = len(buffer.samples)
         packing_started = perf_counter()
         batches = tuple(buffer.feed_forward_generator(advantages, rng))
+        if self.device.type == "cuda" or self.policy.flight_encoder == "hgnn":
+            for batch in batches:
+                self.policy.prepare_batch(batch, self.critic_chunk_size)
         profile_totals["packing_s"] = perf_counter() - packing_started
         packing_memory = process_memory()
         profile_maxima["packing_rss_mb"] = max(
@@ -428,6 +627,20 @@ class MAPPO:
         buffer.release_training_storage()
         del advantages
         post_release_memory = process_memory()
+
+        gpu_profile = {}
+        if self.device.type == "cuda":
+            index = self.device.index if self.device.index is not None else torch.cuda.current_device()
+            torch.cuda.set_device(index)
+            torch.cuda.reset_peak_memory_stats(self.device)
+            transferring = perf_counter()
+            self._move_models(self.device)
+            batches = tuple(_move_batch(batch, self.device) for batch in batches)
+            torch.cuda.synchronize(self.device)
+            gpu_profile["h2d_s"] = perf_counter() - transferring
+            self._gpu_active = True
+            self._events.clear()
+            computing = perf_counter()
 
         for epoch in range(self.args.ppo_epoch):
             if epoch > 0:
@@ -443,12 +656,30 @@ class MAPPO:
                     profile_maxima[key] = max(profile_maxima[key], profile[key])
                 profile_peak_rss_mb = max(profile_peak_rss_mb, profile["peak_rss_mb"])
 
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            gpu_profile["gpu_compute_s"] = perf_counter() - computing
+            for stage in ("forward", "backward", "optimizer"):
+                profile_totals[stage + "_s"] = sum(
+                    first.elapsed_time(last) / 1000.0
+                    for name, first, last in self._events if name == stage
+                )
+            gpu_profile["gpu_peak_allocated_mb"] = torch.cuda.max_memory_allocated(self.device) / 2**20
+            gpu_profile["gpu_peak_reserved_mb"] = torch.cuda.max_memory_reserved(self.device) / 2**20
+            transferring = perf_counter()
+            self._move_models(torch.device("cpu"))
+            totals = {name: float(value) for name, value in totals.items()}
+            gpu_profile["d2h_s"] = perf_counter() - transferring
+            self._gpu_active = False
+            self._events.clear()
+
         training_end_memory = process_memory()
         divisor = self.args.ppo_epoch * self.args.num_mini_batch
         return (
             {key: value / divisor for key, value in totals.items()}
             | profile_totals
             | profile_maxima
+            | gpu_profile
             | {
                 "training_start_rss_mb": training_start_memory["rss_mb"],
                 "post_release_rss_mb": post_release_memory["rss_mb"],

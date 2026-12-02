@@ -1,4 +1,4 @@
-"""并行采样完整回合，训练飞行、放置或联合 MLP MAPPO。"""
+"""并行采样完整回合，训练飞行、放置或联合 MAPPO。"""
 
 import argparse
 import ctypes
@@ -10,7 +10,6 @@ import signal
 import sys
 from time import perf_counter
 import tomllib
-from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -29,6 +28,53 @@ from methods_v2.mappo.buffer import FlightRolloutBuffer, JointRolloutBuffer, Pla
 from methods_v2.mappo.features import FeatureBuilder
 from methods_v2.mappo.policy import Policy, checkpoint_args
 from methods_v2.mappo.reward import compute_reward
+from methods_v2.hypergraph.graph import GraphBuilder
+from methods_v2.hypergraph.partition import partition_graph
+
+
+def build_graph_inputs(snapshot, features, builder):
+    """仅为有任务的 owner 建图，保存原任务顺序映射和候选节点索引。"""
+    graphs, indices, candidates = [], [], []
+    task_order = {key: i for i, key in enumerate(features.keys)}
+    dags = {dag.id: dag for dag in snapshot.new_dags}
+    for owner in np.unique(features.owners):
+        graph = builder.build_local(snapshot, int(owner), features)
+        graph, _ = partition_graph(graph, builder.edges["partition"])
+        graphs.append(graph)
+        indices.append(np.array([task_order[key] for key in graph.task_keys], dtype=np.int64))
+        nodes = np.full((len(graph.task_keys), len(snapshot.uav_positions) + 1), -1, dtype=np.int64)
+        for row, (dag_id, _) in enumerate(graph.task_keys):
+            nodes[row, 0] = graph.ue_indices[dags[dag_id].ue_id]
+            for uav, index in graph.uav_indices.items():
+                nodes[row, uav + 1] = index
+        candidates.append(nodes)
+    return dict(local_graphs=graphs, slot_task_indices=indices, candidate_nodes=candidates)
+
+
+def build_flight_inputs(snapshot, features, builder):
+    """为全部 UAV 构造飞行局部图，保留空任务与孤立节点。"""
+    graphs, nodes = [], []
+    for owner in range(len(snapshot.uav_positions)):
+        graph = builder.build_local(snapshot, owner, features)
+        graph, _ = partition_graph(graph, builder.edges["partition"])
+        graphs.append(graph)
+        nodes.append(graph.uav_indices[owner])
+    return dict(flight_graphs=graphs, flight_nodes=nodes)
+
+
+def build_global_inputs(snapshot, features, graph_builder, settings):
+    """构造动作前全局图和含覆盖外任务的五项缩放统计。"""
+    graph = graph_builder.build_global(snapshot, features)
+    graph, _ = partition_graph(graph, enabled=graph_builder.edges["partition"])
+    scales = graph_builder.scales
+    stats = np.array((
+        len(snapshot.new_dags) / scales.dags,
+        (len(snapshot.new_dags) - len(snapshot.candidates)) / scales.dags,
+        len(graph.task_keys) / scales.tasks,
+        sum(dag.cpu_cycles.sum() for dag in snapshot.new_dags) / scales.global_cycles,
+        (settings.scheduling.arrival_slots - snapshot.slot) / settings.scheduling.arrival_slots,
+    ), dtype=np.float32)
+    return dict(global_graph=graph, global_stats=stats)
 
 
 def initialize_worker(settings, args):
@@ -78,10 +124,24 @@ def collect_episode(job):
         generator = torch.Generator().manual_seed(int(sampling_seed))
     snapshot = simulator.reset(seed, episode)
     flight_rng = np.random.default_rng(np.random.SeedSequence([seed, episode, 101]))
+    graph_builder = (GraphBuilder(simulator.settings, builder.ers, args.hypergraph)
+                     if (policy.placement_mode == "hgnn" and args.placement == "actor")
+                     or policy.critic_mode == "hgnn"
+                     or (policy.flight == "actor" and policy.flight_encoder == "hgnn") else None)
     metrics, samples, rewards, values = EpisodeMetrics(), [], [], []
     while snapshot is not None:
         features = builder.build(snapshot)
-        action, sample, value = policy.act(features, generator, deterministic=deterministic)
+        global_inputs = (build_global_inputs(snapshot, features, graph_builder, simulator.settings)
+                         if policy.critic_mode == "hgnn" else {})
+        if policy.flight == "actor" and policy.flight_encoder == "hgnn":
+            global_inputs.update(build_flight_inputs(snapshot, features, graph_builder))
+        if policy.placement_mode == "hgnn" and args.placement == "actor":
+            graph_inputs = build_graph_inputs(snapshot, features, graph_builder)
+            action, sample, value = policy.act(features, generator, deterministic=deterministic,
+                                                graph_inputs=graph_inputs, **global_inputs)
+        else:
+            action, sample, value = policy.act(features, generator, deterministic=deterministic,
+                                             **global_inputs)
         if policy.joint:
             flight, placements = action
         elif args.flight == "follow":
@@ -314,12 +374,18 @@ def load_args(options):
     checkpoint = None
     if options.resume is None:
         with options.method_config.open("rb") as stream:
-            args = SimpleNamespace(**tomllib.load(stream))
+            args = checkpoint_args(tomllib.load(stream))
     else:
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=False)
         args = checkpoint_args(checkpoint["args"])
     if options.seed is not None:
         args.train_seed = options.seed
+    if getattr(options, "flight_encoder", None) is not None:
+        args.flight_encoder = options.flight_encoder
+    if getattr(options, "flight_chunk_size", None) is not None:
+        args.flight_chunk_size = options.flight_chunk_size
+    if args.flight_chunk_size < 1:
+        raise ValueError("flight_chunk_size 必须大于零")
     if options.flight_actor is not None:
         args.flight_actor = options.flight_actor
     if options.user_info is not None:
@@ -330,6 +396,20 @@ def load_args(options):
         args.gamma = options.gamma
     if options.placement is not None:
         args.placement = options.placement
+    if options.placement_actor is not None:
+        args.placement_actor = options.placement_actor
+    if getattr(options, "placement_direct_obs", None) is not None:
+        args.placement_direct_obs = options.placement_direct_obs
+    if getattr(options, "hgnn_relation_split", None) is not None:
+        args.hgnn_relation_split = options.hgnn_relation_split
+    if getattr(options, "hgnn_relation_nonlinear", None) is not None:
+        args.hgnn_relation_nonlinear = options.hgnn_relation_nonlinear
+    if getattr(options, "critic", None) is not None:
+        args.critic = options.critic
+    if getattr(options, "critic_chunk_size", None) is not None:
+        args.critic_chunk_size = options.critic_chunk_size
+    if getattr(options, "device", None) is not None:
+        args.device = options.device
     if options.episodes_per_update is not None:
         args.episodes_per_update = options.episodes_per_update
     if options.rollout_workers is not None:
@@ -338,11 +418,15 @@ def load_args(options):
         args.placement_chunk_size = options.placement_chunk_size
     if checkpoint is not None:
         saved_args = checkpoint_args(checkpoint["args"])
-        saved_mode = (saved_args.flight, saved_args.placement)
-        current_mode = (args.flight, args.placement)
+        saved_mode = (saved_args.flight, saved_args.placement, saved_args.placement_actor,
+                      saved_args.critic, saved_args.flight_encoder, saved_args.placement_direct_obs,
+                      saved_args.hgnn_relation_split, saved_args.hgnn_relation_nonlinear)
+        current_mode = (args.flight, args.placement, args.placement_actor,
+                        args.critic, args.flight_encoder, args.placement_direct_obs,
+                        args.hgnn_relation_split, args.hgnn_relation_nonlinear)
         if current_mode != saved_mode:
             raise ValueError(
-                "续训必须保持 checkpoint 的 flight/placement 模式；"
+                "续训必须保持 checkpoint 的策略、critic、观测直连及关系聚合模式；"
                 "单 actor checkpoint 不自动转换为联合训练。",
             )
     return args, checkpoint
@@ -360,12 +444,24 @@ def main():
     parser.add_argument("--episodes-per-update", type=int)
     parser.add_argument("--rollout-workers", type=int)
     parser.add_argument("--placement-chunk-size", type=int)
+    parser.add_argument("--critic-chunk-size", type=int)
+    parser.add_argument("--device", help="PPO更新设备：cpu、cuda或cuda:卡号")
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--flight-encoder", choices=("mlp", "hgnn"))
+    parser.add_argument("--flight-chunk-size", type=int)
     parser.add_argument("--flight-actor", choices=("shared", "per_uav", "shared_id"))
     parser.add_argument("--user-info", choices=("full", "quadrant", "count"))
     parser.add_argument("--flight", choices=("actor", "follow"))
     parser.add_argument("--gamma", type=float)
     parser.add_argument("--placement", choices=("actor", "heft", "heft_uav"))
+    parser.add_argument("--placement-actor", choices=("mlp", "hgnn"))
+    parser.add_argument("--placement-direct-obs", action=argparse.BooleanOptionalAction,
+                        default=None)
+    parser.add_argument("--hgnn-relation-split", action=argparse.BooleanOptionalAction,
+                        default=None)
+    parser.add_argument("--hgnn-relation-nonlinear", action=argparse.BooleanOptionalAction,
+                        default=None)
+    parser.add_argument("--critic", choices=("mlp", "hgnn"))
     parser.add_argument("--resume", type=Path, help="从 checkpoint 接着训练")
     options = parser.parse_args()
     if options.command == "train" and options.name is None:
@@ -378,6 +474,8 @@ def main():
     if options.command == "smoke":
         args.episodes_per_update = 2
         args.rollout_workers = 2
+        if args.placement_actor == "hgnn":
+            args.evaluation_interval = 2
         options.updates = 2
     torch.set_num_threads(args.training_threads)
     settings = load_settings(options.config)
@@ -397,6 +495,10 @@ def main():
         else:
             name = (f"s2-gamma{str(args.gamma).replace('0.', '').removesuffix('.0')}"
                     if args.flight == "follow" else args.flight_actor)
+        if args.placement_actor == "hgnn":
+            name += "-hgnn"
+        if args.critic == "hgnn":
+            name += "-critic-hgnn"
         output = PROJECT_ROOT / "output/checks/smoke" / name
         if output.exists():
             shutil.rmtree(output)
@@ -430,6 +532,12 @@ def main():
                 "observations", "state", "task_features", "available_actions",
                 "owners", "placements", "log_probs",
             ]
+        if args.placement_actor == "hgnn" and args.placement == "actor":
+            rollout_sample_fields += ["local_graphs", "slot_task_indices", "candidate_nodes"]
+        if args.flight == "actor" and args.flight_encoder == "hgnn":
+            rollout_sample_fields += ["flight_graphs", "flight_nodes"]
+        if args.critic == "hgnn":
+            rollout_sample_fields += ["global_graph", "global_stats"]
         emit(dict(
             kind="configuration", name=name, command=options.command,
             output=str(output), method=vars(args),
@@ -437,6 +545,7 @@ def main():
             rollout_sample_fields=rollout_sample_fields,
             gamma=args.gamma,
             flight_actor=args.flight_actor,
+            critic=args.critic,
             episodes_per_update=args.episodes_per_update,
             rollout_workers=args.rollout_workers,
             actor_optimizer_count=2 if joint else 1,

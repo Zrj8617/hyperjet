@@ -6,6 +6,56 @@ import torch
 from methods_v2.learning.buffer import RolloutBuffer
 
 
+def pack_graphs(batch, samples, args, joint):
+    """将任务字段按局部图对齐，并生成保留整图的任务块。"""
+    graphs, candidates, order = [], [], []
+    task_offset = 0
+    for sample in samples:
+        graphs.extend(sample["local_graphs"])
+        candidates.extend(sample["candidate_nodes"])
+        order.extend(indices + task_offset for indices in sample["slot_task_indices"])
+        task_offset += len(sample["owners"])
+    batch["local_graphs"] = graphs
+    batch["placement_chunks"] = []
+    if not graphs:
+        batch["candidate_nodes"] = torch.empty((0, 6), dtype=torch.long)
+        if not getattr(args, "placement_direct_obs", False):
+            batch["task_features"] = batch["task_features"][:, :, 8:]
+        return
+    order = torch.from_numpy(np.concatenate(order))
+    names = ("task_features", "available_actions", "placements", "owners",
+             "placement_log_probs" if joint else "log_probs",
+             "placement_advantages" if joint else "advantages")
+    for name in names:
+        batch[name] = batch[name].index_select(0, order)
+    if not getattr(args, "placement_direct_obs", False):
+        batch["task_features"] = batch["task_features"][:, :, 8:]
+    batch["candidate_nodes"] = torch.from_numpy(np.concatenate(candidates))
+    limit = getattr(args, "placement_chunk_size", 16384)
+    g_start = t_start = tasks = 0
+    for g, graph in enumerate(graphs):
+        count = len(graph.task_keys)
+        if g > g_start and tasks + count - t_start > limit:
+            batch["placement_chunks"].append((g_start, g, t_start, tasks))
+            g_start, t_start = g, tasks
+        tasks += count
+    batch["placement_chunks"].append((g_start, len(graphs), t_start, tasks))
+
+
+def pack_global_graphs(batch, samples):
+    """按 minibatch 时隙顺序保存全局图和五项动作前统计。"""
+    batch["global_graphs"] = [sample["global_graph"] for sample in samples]
+    batch["global_stats"] = torch.from_numpy(np.stack([
+        sample["global_stats"] for sample in samples
+    ]).astype(np.float32))
+
+
+def pack_flight_graphs(batch, samples):
+    """按时隙及 UAV 顺序保留全部飞行局部图。"""
+    batch["flight_graphs"] = [g for sample in samples for g in sample["flight_graphs"]]
+    batch["flight_nodes"] = [n for sample in samples for n in sample["flight_nodes"]]
+
+
 class FlightRolloutBuffer(RolloutBuffer):
     """只组装飞行动作所需字段，不保存放置特征。"""
 
@@ -28,6 +78,10 @@ class FlightRolloutBuffer(RolloutBuffer):
             batch["advantages"] = torch.from_numpy(np.repeat(
                 advantages[indices], agents, axis=0,
             ))
+            if getattr(self.args, "flight_encoder", "mlp") == "hgnn":
+                pack_flight_graphs(batch, samples)
+            if getattr(self.args, "critic", "mlp") == "hgnn":
+                pack_global_graphs(batch, samples)
             yield batch
 
 
@@ -54,6 +108,10 @@ class PlacementRolloutBuffer(RolloutBuffer):
             batch["value_preds"] = torch.from_numpy(self.value_preds[indices])
             batch["returns"] = torch.from_numpy(self.returns[indices])
             batch["advantages"] = torch.from_numpy(np.repeat(advantages[indices], task_counts, axis=0))
+            if getattr(self.args, "placement_actor", "mlp") == "hgnn":
+                pack_graphs(batch, samples, self.args, joint=False)
+            if getattr(self.args, "critic", "mlp") == "hgnn":
+                pack_global_graphs(batch, samples)
             yield batch
 
 
@@ -92,4 +150,10 @@ class JointRolloutBuffer(RolloutBuffer):
             batch["placement_advantages"] = torch.from_numpy(np.repeat(
                 advantages[indices], task_counts, axis=0,
             ))
+            if getattr(self.args, "flight_encoder", "mlp") == "hgnn":
+                pack_flight_graphs(batch, samples)
+            if getattr(self.args, "placement_actor", "mlp") == "hgnn":
+                pack_graphs(batch, samples, self.args, joint=True)
+            if getattr(self.args, "critic", "mlp") == "hgnn":
+                pack_global_graphs(batch, samples)
             yield batch

@@ -52,7 +52,8 @@ class Categorical(nn.Module):
     def forward(self, x, available_actions):
         """将每个候选的特征映射成一个 logit。"""
         logits = self.linear(x).squeeze(-1)
-        return FixedCategorical(logits=logits.masked_fill(~available_actions, -1e10))
+        return FixedCategorical(logits=logits.masked_fill(~available_actions, -1e10),
+                                validate_args=False)
 
 
 class DiagGaussian(nn.Module):
@@ -65,4 +66,4 @@ class DiagGaussian(nn.Module):
 
     def forward(self, x):
         """返回连续动作的对角高斯分布。"""
-        return FixedNormal(self.fc_mean(x), self.log_std.exp())
+        return FixedNormal(self.fc_mean(x), self.log_std.exp(), validate_args=False)

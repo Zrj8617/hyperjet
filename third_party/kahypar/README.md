@@ -1,5 +1,12 @@
 # KaHyPar configuration
 
+`km1_kKaHyPar_sea20.ini` is copied verbatim from the KaHyPar v1.3.7 release
+for the hypergraph builder. Its objective is `km1`.
+
+- Source: https://github.com/kahypar/kahypar/blob/v1.3.7/config/km1_kKaHyPar_sea20.ini
+- License: MIT (upstream KaHyPar)
+- Runtime overrides after loading: K = visible UAV count, epsilon = 0.03, seed = 42.
+
 `cut_rKaHyPar_sea20.ini` is vendored from the upstream KaHyPar repository so
 clean-mainline runs do not depend on a machine-specific configuration path.
 
