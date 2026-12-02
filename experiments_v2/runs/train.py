@@ -154,7 +154,11 @@ def collect_episode(job):
                 "heft_uav": choose_heft_uav,
             }[args.placement](snapshot, builder.ers)
         result, following = simulator.step(flight, placements)
-        reward = compute_reward(result, simulator.settings.scheduling.deadline_s, args.expected_arrivals)
+        reward = compute_reward(
+            result, simulator.settings.scheduling.deadline_s, args.expected_arrivals,
+            reward_mode=args.reward_mode, delay_count=args.delay_count,
+            flight_energy_ref=args.flight_energy_ref,
+        )
         metrics.add(snapshot, result, placements)
         metrics.reward += reward
         if not deterministic:
@@ -310,7 +314,7 @@ def train(settings, args, updates, seed_output, emit, checkpoint):
 
 
 def check_reward(settings, args, emit):
-    """贪心回合核对负奖励还原后的平均归一化时延。"""
+    """贪心回合核对奖励分项及还原后的平均归一化时延。"""
     simulator = Simulator(settings)
     snapshot = simulator.reset(args.train_seed, 0)
     ers = ERS(simulator.router, settings)
@@ -320,10 +324,20 @@ def check_reward(settings, args, emit):
         placements = choose_greedy(snapshot, ers)
         result, following = simulator.step(sample_flight(snapshot, flight_rng), placements)
         metrics.add(snapshot, result, placements)
-        metrics.reward += compute_reward(result, settings.scheduling.deadline_s, args.expected_arrivals)
+        metrics.reward += compute_reward(
+            result, settings.scheduling.deadline_s, args.expected_arrivals,
+            reward_mode=args.reward_mode, delay_count=args.delay_count,
+            flight_energy_ref=args.flight_energy_ref,
+        )
         snapshot = following
+    delay_return = metrics.reward
+    count = args.expected_arrivals
+    if args.reward_mode == "energy":
+        delay_return = 2 * metrics.reward + metrics.energy["flight_energy_j"] / args.flight_energy_ref
+        count = args.delay_count
     emit(dict(kind="reward_check", seed=args.train_seed, episode=0, offers=metrics.offers,
-              restored_delay=-metrics.reward * args.expected_arrivals / metrics.offers,
+              reward_mode=args.reward_mode,
+              restored_delay=-delay_return * count / metrics.offers,
               mean_normalized_delay=metrics.delay_s / (metrics.offers * settings.scheduling.deadline_s),
               invalid_placements=metrics.invalid))
 
@@ -398,6 +412,8 @@ def load_args(options):
         args.placement = options.placement
     if options.placement_actor is not None:
         args.placement_actor = options.placement_actor
+    if getattr(options, "observation_mode", None) is not None:
+        args.observation_mode = options.observation_mode
     if getattr(options, "placement_direct_obs", None) is not None:
         args.placement_direct_obs = options.placement_direct_obs
     if getattr(options, "hgnn_relation_split", None) is not None:
@@ -416,17 +432,25 @@ def load_args(options):
         args.rollout_workers = options.rollout_workers
     if options.placement_chunk_size is not None:
         args.placement_chunk_size = options.placement_chunk_size
+    if args.reward_mode not in ("delay", "energy"):
+        raise ValueError("reward_mode必须为delay或energy")
+    if args.delay_count <= 0 or args.flight_energy_ref <= 0:
+        raise ValueError("奖励归一化参考值必须大于零")
     if checkpoint is not None:
         saved_args = checkpoint_args(checkpoint["args"])
         saved_mode = (saved_args.flight, saved_args.placement, saved_args.placement_actor,
                       saved_args.critic, saved_args.flight_encoder, saved_args.placement_direct_obs,
-                      saved_args.hgnn_relation_split, saved_args.hgnn_relation_nonlinear)
+                      saved_args.hgnn_relation_split, saved_args.hgnn_relation_nonlinear,
+                      saved_args.observation_mode, saved_args.reward_mode,
+                      saved_args.delay_count, saved_args.flight_energy_ref)
         current_mode = (args.flight, args.placement, args.placement_actor,
                         args.critic, args.flight_encoder, args.placement_direct_obs,
-                        args.hgnn_relation_split, args.hgnn_relation_nonlinear)
+                        args.hgnn_relation_split, args.hgnn_relation_nonlinear,
+                        args.observation_mode, args.reward_mode,
+                        args.delay_count, args.flight_energy_ref)
         if current_mode != saved_mode:
             raise ValueError(
-                "续训必须保持 checkpoint 的策略、critic、观测直连及关系聚合模式；"
+                "续训必须保持 checkpoint 的策略、critic、观测处理及关系聚合模式；"
                 "单 actor checkpoint 不自动转换为联合训练。",
             )
     return args, checkpoint
@@ -455,6 +479,7 @@ def main():
     parser.add_argument("--gamma", type=float)
     parser.add_argument("--placement", choices=("actor", "heft", "heft_uav"))
     parser.add_argument("--placement-actor", choices=("mlp", "hgnn"))
+    parser.add_argument("--observation-mode", choices=("train", "raw", "detach", "frozen"))
     parser.add_argument("--placement-direct-obs", action=argparse.BooleanOptionalAction,
                         default=None)
     parser.add_argument("--hgnn-relation-split", action=argparse.BooleanOptionalAction,

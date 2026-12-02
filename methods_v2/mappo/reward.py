@@ -1,4 +1,4 @@
-"""按全部到达 DAG 的实际完成时延计算团队奖励。"""
+"""按全部DAG时延及可选的团队飞行能耗计算奖励。"""
 
 
 def compute_total_delay(result):
@@ -9,6 +9,11 @@ def compute_total_delay(result):
                for dag in (*result.completed_dags, *result.timed_out_dags))
 
 
-def compute_reward(result, deadline_s, expected_arrivals):
-    """团队奖励为负的总归一化时延，以固定期望到达数缩放。"""
-    return -compute_total_delay(result) / (expected_arrivals * deadline_s)
+def compute_reward(result, deadline_s, expected_arrivals, *, reward_mode="delay",
+                   delay_count=60.0, flight_energy_ref=960.0):
+    """保留纯时延奖励，能耗版将两项归一化代价各赋权0.5。"""
+    delay = compute_total_delay(result)
+    if reward_mode == "energy":
+        return -0.5 * (delay / (delay_count * deadline_s)
+                       + result.flight_energy_j / flight_energy_ref)
+    return -delay / (expected_arrivals * deadline_s)

@@ -178,7 +178,7 @@ reward、关键路径、超图等只在方法层计算，不存进实体。
 
 1. 不设 `EntityRef` 之类的实体引用类型：UE、UAV 用整数下标，子任务用 `(dag_id, node_id)`。
 2. 不写 `validate_dag`：DAG 只由本项目生成器产生，结构性质由 §0.4.12 的一次性脚本检查。
-3. 不设冻结 UE 移动的开关：UE 移动与策略无关（§0.4.14）。
+3. 默认 UE 仍按 §0.4.14 移动和逐回合重抽位置；`user.stationary` 默认 false。11-18 用户确认的静止用户 S2 专项开启 true：按场景 seed 与固定布局回合0生成 UE 坐标，跨时隙、跨 episode、跨采样进程不变；评估 seed1 使用独立布局。热点及 UAV 初始位置仍逐回合生成，到达和 DAG 随机流不冻结。具体实验见 §0.5.11 第11条。
 4. 快照不复制，`SlotResult` 不放 reward 和指标（§0.4.8）。
 
 ## 0.5 时隙流程、通信与 Gate 4 规则
@@ -223,7 +223,7 @@ reward、关键路径、超图等只在方法层计算，不存进实体。
    局部超图只用该 UAV 能得到的信息（自己、关联的被覆盖用户及其子任务、邻居 UAV）。
 4. 动作：节点打分器（所有子任务共用一个小 MLP）输出每个子任务在候选执行节点（候选 UAV 和该 DAG 的用户）上的分布，不可选的掩码；飞行用高斯头；两部分对数概率相加。
 5. 邻居负载摘要：开关，默认开。时隙开始时邻居告知本时隙要管的子任务数和总计算量，作为局部超图中邻居 UAV 节点的特征（信令假设同 §0.5.1 第 3 条）。
-6. 奖励：MLP 版先只做时延，公式见 §0.5.11 第 5 条；能耗和子任务级奖励以后再加。
+6. 奖励：后续能耗版本采用时延与飞行能耗各0.5的团队奖励，公式及实施边界见 §0.5.11 第 5 条；计算、通信能耗仍只作指标，子任务级奖励未定。已启动及另有明确实验方案的纯时延实验保留原设置。
 7. 环境快照：时隙开始、到达与关联做完后给方法层的只读视图（§0.4.8），不复制数组；每个时隙从空队列开始，快照里没有队列状态。字段：
    - `slot`：时隙序号（截止 = 时隙开始 + `deadline_s`，现算）；
    - `uav_positions` (N, 3)、`ue_positions` (M, 3)；
@@ -287,7 +287,7 @@ reward、关键路径、超图等只在方法层计算，不存进实体。
 
 1. 划分超边 ε = 0.03 要求各块几乎一样大，若各 UAV 手上任务数相差悬殊，可能拆开本该在一起的一群任务；先照 HyperJet，看实验再定（可放大 ε 或用计算量做节点权重）。
 2. 孤立 UAV（300 m 内没有邻居，约 10%）：训练时统计；偏高再考虑加 UAV 或给 actor 全体 UAV 的位置。
-3. 奖励：MLP 版只做时延（§0.5.11 第 5 条）；能耗、子任务级奖励（第 6 条）以后再加。
+3. 奖励：后续能耗版本的时延＋飞行能耗方案已定，见 §0.5.11 第 5 条；计算、通信能耗进入奖励及子任务级奖励（第 6 条）仍未安排。
 4. Gate 7 不给旧训练代码做适配：方法层按 §0.5.3 新写，旧训练代码不动；以后若要旧方法当基线，在新框架里按其思路重写。
 5. 对比实验（JTPDTS、HYGMA、TGCNet、HyperJet 等）以后再做。
 6. 用户考虑给每个子任务单独的奖励（奖励设计时再定；可参考 One-shot DAG（NeurIPS 2025）的节点级密集奖励）。
@@ -334,7 +334,15 @@ experiments_v2/              # 实验入口（对应 MRDTS scripts/）
 2. 仓库根目录的旧代码（`environment/`、`marl_models/`、`train.py` 等）本轮不动，Gate 8 再删。
 3. 新代码不 import 旧代码；要用的旧实现（如 typed-gated HGNN）复制到 `methods_v2/` 改写。
 4. 命名：文件名一个词，不加目录已表达的前缀（写 `checks/env.py`，不写 `check_env.py`）。正式实验名为“内容_月日”，内容一个词（如 `joint_1106`、`flight_1110`、`sweep_1105`），同一天再跑加 `b`、`c`；同一组实验的不同方案在内容后加“-方案名”（如 `s1-shared_1109`、`s1-id_1109`）。检查类子命令（如 `runs/train.py check-reward`）算小实验，按子命令名写到 `output/checks/<子命令名>/`。
-5. 产物：`output/` 不进 git（写入 `.gitignore`）。小实验写到 `output/checks/<脚本名>/`，每次覆盖、不留历史（`checks/replay.py` 再按来源实验分一层：`output/checks/replay/<实验名>/`，只覆盖本次重放的那几个实验）；正式实验写到 `output/runs/<实验名>/`，内含 `config/`（运行时环境与方法配置的副本）、`seed<k>/`（`metrics.jsonl`、`checkpoints/`）、`figures/`、`summary.json`。Python 虚拟环境放在仓库外。所有实验（含小实验）都在服务器上跑，产物只留在服务器的 `output/`，不拷回本地；本地与服务器只保持代码同步。仓库目录：本地 `D:\CodeFile\HyperUAV-zdq`，服务器 `/data2/zrj2025/HyperUAV-zdq`。
+
+   - S3 正式实验固定命名为 `s3-<飞行方案>-<卸载方案>-<critic方案>-gammaXX_<月日>`，三个方案字段依次对应飞行、卸载和 critic。飞行可为 `follow`（规则飞行）、`mlp`（MLP＋RL）、`hgnn`（HGNN＋RL）或`raw`（移除前置MLP＋RL）；卸载可为 `mlp`、`hgnn`或`raw`，均由 RL 决策；critic 可为 `mlp` 或 `hgnn`。
+   - 当前折扣版本沿用 `gamma50`＝0.5、`gamma80`＝0.8、`gamma99`＝0.99。双 Actor 当前共用一个 γ，名称中写一个折扣标签；标签记录实际运行值，默认超参仍以方法配置为准。
+   - 时延＋飞行能耗版在critic字段后加`-energy`，如`s3-hgnn-hgnn-mlp-energy-gamma50_<月日>`；奖励公式以§0.5.11第5条为准，不与同网络纯时延来源混名。
+   - 观测MLP正式主实验中，`raw`表示MLP Actor删除前置观测编码、直接使用原构造及缩放后的观测，飞行/卸载字段可写`raw`；detach和frozen仍写`mlp`，在critic字段后加`-detach`或`-frozen`。例如`s3-raw-hgnn-mlp-gamma50_<月日>`、`s3-mlp-hgnn-mlp-detach-gamma50_<月日>`、`s3-hgnn-mlp-mlp-frozen-gamma50_<月日>`；NN/NH/HN仅作展示代号。
+   - 日期取该实验实际启动月日，seed 放在 `seed10/`、`seed11/`、`seed12/` 子目录中，同日重跑仍加 b、c。默认移动用户场景直接使用上述名称；静止用户场景在 `s3` 后加 `stationary`，如 `s3-stationary-follow-hgnn-mlp-gamma50_1123`。
+   - 规范名称示例 `s3-follow-hgnn-mlp-gamma50_1123` 表示规则飞行、HGNN＋RL 卸载、MLP critic、γ＝0.5。已有实验在比较表中注明实际方案及真实来源名；本轮原 `s2-hgnn-gamma50_1123` 已统一目录和记录为上述规范名，原始名称与命令保留在 `launch.json`。名称突出方案差异，训练规模、workers、七个超图开关等仍由实际配置副本记录。
+
+5. 产物：`output/` 不进 git（写入 `.gitignore`）。小实验写到 `output/checks/<脚本名>/`，每次覆盖、不留历史（`checks/replay.py` 再按来源实验分一层：`output/checks/replay/<实验名>/`，只覆盖本次重放的那几个实验）；正式实验写到 `output/runs/<实验名>/`，内含 `config/`（运行时环境与方法配置的副本）、`seed<k>/`（`metrics.jsonl`、`checkpoints/`）、`figures/`、`summary.json`。Python 虚拟环境放在仓库外。所有实验（含小实验）都在服务器上跑，原始产物只留在服务器的 `output/`，不拷回本地；代码、维护文档、项目 skill 和 Excel 统一本地编辑，服务器执行所需的规则和提示词从本地同步副本，具体按根目录 `AGENTS.md`。仓库目录：本地 `D:\CodeFile\HyperUAV-zdq`，服务器 `/data2/zrj2025/HyperUAV-zdq`。
 6. 旧路线的脚本留在 `scripts/`，不动，Gate 8 随旧代码一起删。
 
 ### 0.5.9 Gate 4 运行规则
@@ -454,23 +462,28 @@ experiments_v2/              # 实验入口（对应 MRDTS scripts/）
    - 局部观测 o_i（定长，5 架 UAV 时 32 维）：自己位置（2）；其余 4 架 UAV 按编号各 5 维：是否邻居、相对位置（2）、邻居负载摘要（它本时隙管理的子任务数、总 cycles，§0.5.3 第 5 条），非邻居全填 0（20）；自己关联的被覆盖 UE：个数、相对重心（2）、相对自己四个象限各占这些 UE 的比例（没有关联 UE 时全 0）（7）；自己本时隙管理的新 DAG：DAG 数、子任务数、总 cycles（3）。actor 实际用哪些关联用户信息由 `config/methods/mappo.toml` 的 `user_info` 决定（默认 `full`，即上面这 32 维；见第 11 条 S1 对照实验）。
    - 打分特征（每个（子任务, 候选）一条）：子任务的 `cpu_cycles`、`output_bits`、是否入口、是否 sink、ERS rank、入口的 `input_bits`（非入口填 0，§0.5.7 第 11 条）、所在 DAG 的总 cycles 和子任务数；候选的是否 UE、是否自己、主频、负载摘要（自己用自己的，邻居用摘要，UE 填 0）；子任务在该候选上的计算时长、入口的上传参考时长、sink 的回传参考时长（用 `ERS.compute_duration`、`upload_duration`、`return_duration`，不适用的填 0）。
    - 网络：飞行 actor = o_i → 主干 MLP → DiagGaussian（均值线性层 gain 0.01，log_std 为可学习参数、初值 0，照官方）；放置 actor = o_i → 自己的主干 MLP → h_i，打分器 = 小 MLP([h_i, 打分特征]) → 一个 logit，所有 UAV、所有子任务共用。两个 actor 不共用主干；MLP 都照官方 `networks.py`。
+   - MLP Actor前置观测编码用互斥`observation_mode=train/raw/detach/frozen`控制，默认train兼容原checkpoint，仅作用于选择MLP的Actor。raw移除完整观测MLP及其中LayerNorm，shared/full下飞行32维直接接线性均值头，卸载32维直接拼16维特征后接48维打分MLP；detach在原64维观测MLP完整输出处断梯度；frozen冻结该MLP全部参数（含LayerNorm）。飞行均值头和log_std、卸载打分网络及输出层、HGNN Actor和MLP Critic均正常学习。detach/frozen从相同随机初始化起步，保留原参数创建顺序，不加载已训练的编码器；模式随配置、worker重建和checkpoint恢复。
    - 缩放（只在 `features.py` 顶部定义一处；分母能由 settings 算的都由 settings 算；不做运行时统计归一化）：
      - 个数除以最大可能值：UE 数、网格人数 ÷ `user.count`（60）；DAG 数 ÷ `user.count`（每个 UE 每时隙最多一个 DAG）；子任务数 ÷ (`user.count` × `dag.max_tasks`)（480）；单个 DAG 的子任务数 ÷ `dag.max_tasks`（8）；
      - 主频 ÷ `uav.cpu_frequency_hz`；单个子任务的 `cpu_cycles` ÷ 1.5e8；比特 ÷ 1e6；时长 ÷ `deadline_s`；位置、相对位置 ÷ `side_length_m`，其中关联 UE 的相对重心 ÷ `air_range_m`（让“用户在哪个方向”这类线索量级接近 1）；是否类特征取 0/1；
      - 三个总 cycles 除以对应算力（若也除以 1.5e8，典型值约 6.5 / 15 / 127，会压扁其他特征；Claude 按 §0.5.5 均值估算）：所在 DAG 的总 cycles ÷ (`user.cpu_frequency_hz` × `deadline_s`)，即全本地算完要几个截止期；自己管理的、邻居负载摘要里的总 cycles ÷ (`uav.cpu_frequency_hz` × `slot_duration_s`)，即单架 UAV 的负载率；critic 全局状态里的新 DAG 总 cycles ÷ (`uav.count` × `uav.cpu_frequency_hz` × `slot_duration_s`)，即全体 UAV 的负载（§0.5.5）。
 4. Critic（集中式）：
+   - 11-23 门禁三增加 `critic = "mlp" / "hgnn"`，默认 `mlp`。HGNN 使用独立全局图；放置Actor和Critic的传播层数共用 `hgnn_num_layers = 1 / 2`，默认1层，独立于控制MLP的 `layer_N`。第1层保留原结构，第2层用独立参数接收64维节点表示，沿用类型投影、超图聚合、门控、残差与归一化，输出仍64维；旧checkpoint缺层数字段时按1层加载。UAV、UE、TASK 分别取64维均值，拼接新DAG数、覆盖外新DAG数、总子任务数、总cycles、剩余时隙比例，共197维，送入现有价值MLP。前四项含覆盖外任务，沿用 `FeatureBuilder.scales`；无任务时TASK均值及前四项统计为0。PPO按时隙分块重算价值，默认每块512个时隙，ValueNorm每个minibatch按完整returns更新一次，损失按全批时隙数累计，最后统一裁剪梯度并更新一次。
    - 全局状态 s_t（定长，180 维）：5 架 UAV 的 o_i 拼接（照官方 `use_centralized_V`，160）；本时隙新 DAG 总数（含覆盖外）、其中覆盖外的个数、新 DAG 总 cycles（3）；全部 60 个 UE 在 4 × 4 网格里的人数（16）；剩余时隙比例 (T − t) / T（1）。
    - 团队奖励相同，所有 UAV 共用一个价值：每个时隙算一次，不加智能体 one-hot（官方 MPE 同；旧代码加了）。
    - 必须含新 DAG 总数：到达多的时隙奖励更负，与策略无关，靠 critic 扣掉。
-5. 奖励（只做时延，所有 UAV 共用）：
+5. 奖励（能耗版本，所有 UAV 共用，12-02用户已授权四路接力实施）：
 
-   $$r_t = -\frac{1}{\bar N}\sum_{d\in\mathcal D_t}\frac{f_d-a_d}{D}$$
+   $$r_t=-0.5\frac{\sum_{d\in\mathcal D_t}(f_d-a_d)}{N_{\mathrm{ref}}D}-0.5\frac{\sum_{i=1}^{N_{\mathrm{UAV}}}E^{\mathrm{flight}}_{i,t}}{E^{\mathrm{flight}}_{\mathrm{ref}}},\qquad N_{\mathrm{ref}}=60,\quad E^{\mathrm{flight}}_{\mathrm{ref}}=960\,\mathrm{J}.$$
 
-   - $\mathcal D_t$：本时隙新到的全部 DAG（`SlotResult.completed_dags` + `timed_out_dags`，含覆盖外的）；$a_d$ = `arrival_time_s`（时隙开始）；$f_d$ = `finish_time_s`（超时的 DAG 也有，环境照样算完）；$D$ = `deadline_s` = 1.0 s；$\bar N$ = 每时隙期望到达数，p = 0.24 时 19.5（§0.5.5），写在 `config/methods/mappo.toml`，扫 p 时同步改。
-   - 求和后除以常数，不对本时隙求平均：每个 DAG 权重相同，对应“全部 DAG 平均时延”；没有 DAG 的时隙为 0，不用特判。$\bar N$ 只是缩放，不改变最优策略。
-   - 不设上限（20 MHz、p = 0.24 下超过 3 s 的 DAG 约 0.6%，最长 5.19 s，自写统计；量纲由 ValueNorm 处理；上限会让最慢的 DAG 没有改进动力）；超时不另罚；越界不罚（越界者留在原地，`environment_v2/entities/uav.py` 第 31–37 行）；能耗只作指标（§0.4.13 第 2 条）。
-   - `invalid_placements` 必须为 0；不为 0 说明 mask 有错，直接报错，不进奖励。
-   - 依据：只做时延的 DAG 工作主流是“负时延 / 负时延增量，按全本地时延或截止期归一化”（DRLTO，IEEE TC 2022；Qi 等，NeurIPS 2025；见项目文献清单“11-06 时延奖励补充调研”）。环境每时隙从空队列开始、当场算完（§0.5.1 第 6 条），奖励在本时隙就能结算，不需要 Decima 式跨步记账。
+   - $\mathcal D_t$：本时隙新到的全部 DAG（`SlotResult.completed_dags` + `timed_out_dags`，含覆盖外的）；$a_d$ = `arrival_time_s`（时隙开始）；$f_d$ = `finish_time_s`（超时的 DAG 也有，环境照样算完）；$D$ = `deadline_s`，当前1.0s。时延分母使用固定参考数量60，不除以本时隙实际到达数或完成数，也不自动改成期望到达数19.5。仍对全部DAG总时延求和，不能只统计按时任务。
+   - 飞行能耗分子为本step全部UAV的实际推进能耗，沿用实体物理公式，含越界保持原位时的悬停能耗；计算、传输与回传能耗不加入本版奖励，仍作分项指标。飞行能耗参考值同样取团队口径，不能用团队分子除单机上限。当前5架、每速度分量最大15m/s、飞行和时隙长度均1s，合速度最大15√2m/s；现功率曲线在允许速度区间内的最大值约191.704388W，故单机每step最大191.704388J、团队物理最大958.521942J。用户本次明确向上取整，奖励分母最终固定为960J，不再用958.521942J或955J；物理最大值只保留为取整依据，不修改真实能耗统计。
+   - 本版实施时保存明确的960J奖励参考值，不把它误写成物理模型精确最大值，也不另写一套功率公式。改变UAV数量、速度或时长等物理设置时，按现有功率函数重新核对团队上限及参考值，再明确记录新的配置，不在训练中途自动调整。通式为团队最大值 = UAV数量 × [飞行时长 × 允许速度区间最大推进功率 + 剩余悬停时长 × 悬停功率]。
+   - 两项目标权重固定0.5/0.5，表示归一化代价同等赋权，不保证奖励变化或梯度贡献相等。时延不截断、不保证归一化后≤1，超时仍按实际时延计入；无DAG时只有时延项为0，飞行能耗项仍正常结算。超时不另罚；越界不另罚，位置保持原位、能耗按现有悬停口径计入。不因本方案修改任务生成、队列、飞行时序或物理参数。
+   - **后续观察条件（用户原话）**：“先选60，要后续观察到完成任务数在60以上可以换到80”。该项作为后续评估条件保留，不实现自动切换。先核对是否为同一step、整个系统的DAG完成数（不是跨step/回合累计、子任务数或多个worker合计）。当前60个UE每step最多生成60个DAG、队列不跨时隙，因此该口径下完成数不会超过60；若以后规模或执行设置变化导致确实超过60，再据真实数据讨论改为80，并在下一次明确配置中记录，不在训练途中静默改奖励。
+   - `invalid_placements` 必须为0；不为0说明mask有错，直接报错，不进奖励。
+   - **实施及历史边界**：原纯时延奖励`r=-总时延/(19.5×D)`保留为旧配置及旧checkpoint默认；观测MLP九路实验仍按本节第11条的19.5原口径执行，旧24路不恢复或改配。12-02用户随后明确授权：九路及其正常绘图收尾全部结束后，四路新奖励四路并发，从头seed10各200次；组合为HHM gamma=.5、HHM gamma=.99、MMM gamma=.5、HHH gamma=.5，观测编码均为train，其他环境与超参沿用九路配置来源的原HHM。旧奖励HHM gamma=.99因果对照本次不额外加入，不据这四路单独判断旧gamma现象根因。新奖励用独立执行副本及独立控制目录`output/runs/energy_1202/`，不修改正在被九路读取的服务器主仓库源码；接力读取`output/runs/observation_1202/state.json`等待前置完成，不按旧ETA放行，前置失败或停止则不启动本组。沿用GPU0/1/2和真实内存/显存余量判断；正式名称为`s3-<飞行>-<卸载>-<critic>-energy-gammaXX_<实际启动月日>`，不续旧checkpoint。实际配置和checkpoint保存`reward_mode=energy`、`delay_count=60`、`flight_energy_ref=960`；默认仍为delay，不把旧奖励实验解释成能耗版。每路seed与summary图及全组叠加图复用`runs/plot.py`正常收尾，只生成PNG。实施步骤见`docs/superpowers/plans/2026-12-02-energy.md`。
+   - **独立服务器交付（12-03用户补充）**：同一四组允许由师弟从GitHub分支`param-realign-20260914`拉取，在其`ssd-data3`实际路径下新建Python3.12专用环境执行；最多两路并发，结束一路接下一路，启动健康后停止窗口监控。使用`checks/energy.py prepare --standalone --capacity 2 --gpus <本机可用编号> --stamp 1202`，从仓库配置独立生成计划，不依赖我方旧checkpoint、观测九路目录或state。此次回传的组目录固定`energy_1202`，四个实验名固定`s3-<飞行>-<卸载>-<critic>-energy-gammaXX_1202`以便对齐，真实启动日期另记，不误称12-02启动；这是本批交付的命名例外。每组仍seed10从头200次、正常train观测、同一固定评估集和60/960奖励，不因换服务器改变算法。沿用原绘图入口及PNG布局，正常收尾后自动打包，保留训练与绘图的分别状态。具体执行见`docs/superpowers/plans/2026-12-03-energy-transfer.md`；未因此取消或调整我方已挂的四路接力。
 6. 超参（`config/methods/mappo.toml`，全部照官方 on-policy `onpolicy/config.py` 默认）：
 
    | 项 | 值 |
@@ -483,17 +496,18 @@ experiments_v2/              # 实验入口（对应 MRDTS scripts/）
    | 网络 | hidden 64、layer_N 1、ReLU、输入 LayerNorm、正交初始化、动作输出层 gain 0.01 |
    | 每次更新的样本 | 官方 MPE 是 32 个并行环境 × 200 步；本项目每次更新跑 `episodes_per_update` = 32 个完整 episode（每个 200 时隙），由 `rollout_workers` = 32 个子进程同时跑（第 7 条），样本量与官方相同 |
    | 更新时 torch 线程数 `training_threads` | 8（只影响速度；采样子进程各用 1 个线程） |
-   | $\bar N$ | 19.5（第 5 条） |
+   | PPO 更新设备与分块 | `device="cuda"`，FP32、关闭 TF32；`placement_chunk_size=16384`、`critic_chunk_size=512`。卡号由 `CUDA_VISIBLE_DEVICES` 或 `device="cuda:卡号"` 选择，显式 `--device cpu` 切回 CPU |
+   | 奖励缩放与权重 | 后续能耗版：时延参考数量60、团队飞行能耗参考值960J（物理最大值向上取整）、两项各0.5；当前代码及纯时延实验仍为19.5，实施边界见第5条 |
 
 7. 训练与评估（`experiments_v2/runs/train.py`）：
    - 训练用 (seed = 训练种子, episode = 0, 1, 2, …)，episode 不重复；训练种子不用 1（1 留给评估集），多种子时取 10、11、12；评估固定用 (seed = 1, episode = 0–9)，与训练不重叠，确定性动作；基线也在同一组 (seed, episode) 上跑一次（`experiments_v2/runs/baselines.py`），同口径比较。
-   - 方法层用自己的随机数生成器（§0.4.14 第 6 条）：采样用每个 episode 单独派生的 torch 生成器（见下一项）；minibatch 打乱用由训练 seed 派生的 numpy 生成器。CPU 即可。
+   - 方法层用自己的随机数生成器（§0.4.14 第 6 条）：采样用每个 episode 单独派生的 torch 生成器（见下一项）；minibatch 打乱用由训练 seed 派生的 numpy 生成器。环境、ERS、建图、KaHyPar、采样及 GAE 留在 CPU；PPO 默认在 GPU 更新。静态图和读出索引在 CPU 按原分块预拼，15 轮前一次搬入 GPU，循环内诊断不回读；整批结束后将模型、ValueNorm 和 Adam 状态回到 CPU，供下一批采样及 checkpoint 保存。旧 checkpoint 未保存设备字段时保持 CPU，迁移用 `--device cuda` 明确指定。
    - 并行采样（11-06 起）：每次更新把当前 actor、critic 参数发给子进程，每个子进程跑一个完整 episode，主进程按 episode 编号顺序收样本；32 个 episode 用同一套参数（参数要等全部跑完才更新），与顺序跑等价。每个 episode 的采样随机数由 `np.random.SeedSequence([train_seed, episode])` 单独派生，结果与进程调度无关、可复现。评估的 10 个 episode 同样并行（确定性动作，不用随机数）。理由：服务器上一个 episode 约 6.5 s，顺序跑一次更新约 4.5 min（采样约 3.5 min + 更新约 1 min，按 11-06 冒烟外推），300 次约 22 h；并行后一次更新约 1 min 多。
    - 每次更新打印：训练 episode 的平均回报、按时完成率、平均时延、被覆盖 DAG 占比；value loss、policy loss、熵、近似 KL、裁剪比例、actor 与 critic 梯度范数；每个 episode 用时。每 10 次更新评估一次，打印评估集上的按时完成率、平均时延、被覆盖 DAG 占比、四类能耗。
    - checkpoint 和日志写到 `output/runs/<实验名>/seed<k>/`（§0.5.8 第 5 条）。
 8. 验收：
    - 冒烟（服务器，写到 `output/checks/`）：`episodes_per_update` = 1、2 次更新能跑完；`invalid_placements` 合计为 0；采样到的执行节点都在候选里；ValueNorm 的均值、方差随更新变化；打印每个 episode 用时，据此定服务器上的更新次数。
-   - 奖励核对：用贪心基线跑一个 episode，−Σ r_t × $\bar N$ ÷ 该 episode 的 DAG 总数，应等于该 episode 的平均（时延 ÷ 截止期），只差浮点误差（11-06 冒烟：0.6746593930957117 与 0.674659393095712）。
+   - 奖励核对：后续能耗版分别核对总时延/(60×截止期)、团队飞行能耗/960J及两项各0.5的加和，不能再从总奖励直接反推平均时延；训练和评估均使用同一奖励定义，时延和分项能耗仍从原始物理结果独立统计。纯时延历史核对式为−Σr_t×19.5÷回合DAG总数=平均(时延/截止期)（11-06冒烟：0.6746593930957117与0.674659393095712），不套到能耗版。
    - 并行核对：`episodes_per_update` = 4 时，`rollout_workers` = 1 与 = 4 各跑 2 次更新，每个 episode 的指标和每次更新的损失应完全相同。
    - 服务器训练：先跑 50 次更新，看回报曲线再定总次数；回报曲线上升、评估按时完成率明显高于随机基线（20 MHz、p = 0.24 时 70.8%，§0.5.5）即算跑通（11-06 评估集 seed = 1、episode 0–9 上：随机 71.1%、全本地 65.5%、贪心 85.8%、HEFT 式 86.3%）。HEFT 式 85.7%、其中覆盖内 99.5%，覆盖是主要瓶颈，超过它要靠学会的飞行，不作为跑通标准。
 9. 先记下、出现再处理（不预先写代码）：
@@ -510,7 +524,7 @@ experiments_v2/              # 实验入口（对应 MRDTS scripts/）
    - `runs/plot.py --segments <若干 summary.json>` 另出第五张图：上面六项–时间段（2 × 3），每个实验一条线，同一实验的多个 checkpoint（种子）取平均。
    - 判断“学会了”：评估集平均时延持续下降并稳定；稳定后好于对应基线；至少 3 个种子一致；解释指标和轨迹说得通。只看训练回报不够：11-06 的 50 次更新里回报几乎不动，是放置变好与覆盖下降相互抵消。
    - 论文用图（主对比柱状图、时延 CDF、扫参曲线、消融）等方案定型后再加。
-11. 验证路线（只看时延）。11-11 起正式训练统一跑 200 次更新，方案之间统一用第 200 次的评估比较（评估每 10 次一次，第 100 次的数仍可读出，用来和以前只跑了 100 次的实验对照）：
+11. 验证路线（只看时延）。11-11 起正式训练统一跑 200 次更新，方案之间统一用第 200 次的评估比较（评估每 10 次一次，第 100 次的数仍可读出，用来和以前只跑了 100 次的实验对照）；11-18 已确认的静止用户 S2 专项跑400次，保留第200次作中途对照，以第400次为该实验最终结果：
    - S1 放置固定为 HEFT 式、只学飞行。目标：评估集平均时延低于 HEFT 式 + 随机飞行（11-06 评估集 0.683 s），被覆盖 DAG 占比明显高于随机飞行（约 61%）；并和 §0.5.10 第 6 条的飞行规则比（同一评估集、同一套时间段统计）。设置：
      - 放置每个时隙直接用 `methods_v2/baselines/policies.py` 的 `choose_heft`，不学；飞行单独一个 actor（o_i → 主干 MLP → DiagGaussian），不再和放置共用主干；PPO 的对数概率、比值和熵只算飞行；critic、奖励、超参、评估集同前几条。依据：11-06 的 50 次更新里放置在学（覆盖内按时完成率 75% → 90%），飞行几乎没学到（log_std 0 → 0.2，5 架飞行均值几乎相同，诊断见 `docs/superpowers/reports/2026-11-06-mlp-mappo-results.md`）；师兄 MRDTS `codex/development` 也是飞行、调度两个 actor 分阶段训练，奖励只用时延、不加越界惩罚。越界规则不变、不罚。
      - 三个方案，只差飞行 actor 的参数怎么共享，用 `config/methods/mappo.toml` 的一项 `flight_actor` 切换：`shared`（5 架共用一套）；`per_uav`（每架一套）；`shared_id`（共用一套，o_i 末尾加 5 维 UAV 编号 one-hot，同官方 on-policy SMAC 环境的 `obs_agent_id`）。
@@ -528,5 +542,11 @@ experiments_v2/              # 实验入口（对应 MRDTS scripts/）
      - 核对：`invalid_placements` 为 0；评估集的被覆盖 DAG 占比、覆盖外的按时完成率和平均时延必须与参照线完全相等（轨迹相同时这三项不随放置变，不等说明代码有错）。
      - 判据：与 HEFT 式的评估集平均时延差超过 0.01 s、3 个种子方向一致、逐回合至少 8/10 同方向才算有差别，否则算打平；是否收敛，把训练时延每 10 次更新分一段，看相邻两段平均之差是否小于段内波动；另看覆盖内平均时延与按时完成率、子任务放到 UE / 管理 UAV / 邻居的比例。
      - MLP 版已知的不足：每个子任务单独打分，不知道同一个 DAG 里前驱放在哪，也不知道别的 UAV 往哪放（后一点各自版 HEFT 式也不知道）；前一点留给 S3 的超图。
+   - 静止用户 S2（11-18 用户确认）：`flight=follow`、`placement=actor`、`gamma=0.99`、shared/full，seed10/11/12各400次；32 episodes/update、32 workers、PPO15轮×1 minibatch，奖励、观测及其他超参沿用现配置。仅在独立配置副本中设置 `user.stationary=true`，每个训练seed各自固定UE布局，固定评估seed1、episode0–9使用另一套固定UE布局、任务继续随机。热点和UAV初始位置保留原来的逐episode刷新，故UE处于热点的关系及任务到达负载可随回合变化，不改19.5的奖励缩放常数。实验名 `s2-stationary_<月日>`，从头训练，不续接移动用户checkpoint；该场景的评估数据不与旧移动用户follow参照要求相等。先检查默认移动场景回归、静止坐标与随机任务，再冒烟和正式训练；不据此改变其他实验默认gamma，不进入S3。
    - S3 换超图编码（论文方法）：优于 MLP 版，负载越高差距越大。
+     - 12-02观测MLP正式主实验采用raw、detach、frozen三种处理，各比较NN/NH/HN，共9路seed10从头训练200次，统一可学习MLP Critic，H侧保持当前HGNN正常学习。以G0 HHM原正式实验实际checkpoint/config为配置来源，p=0.24、20MHz、UE CPU 1GHz、移动UE、奖励缩放19.5、shared/full、gamma=0.5、原GAE与优化超参、32 episodes/32 workers、PPO15×1、CPU采样/CUDA FP32更新且TF32关闭、HGNN1层、placement/flight/critic分块16384/512/512、三个直连/关系扩展开关均false。参照复用`s3-hgnn-hgnn-mlp-gamma50_1127`的seed10、1–200次记录，不另训HHM，不混用400次结果；NN/NH/HN为展示代号，名称按§0.5.8。先在隔离源码验收，再停止旧24路控制器及活动训练，然后同步正式副本并启动独立接力；并发由用户确认及实测资源决定。
+
+     - 当前从固定 follow 飞行、只更换卸载编码开始，比较 follow / MLP / MLP 与 follow / HGNN / MLP。11-23启动的γ＝0.5 seed10/11/12及γ＝0.99 seed10均为200次更新；产物分别位于 `output/runs/s3-follow-hgnn-mlp-gamma50_1123/` 和 `output/runs/s3-follow-hgnn-mlp-gamma99_1123/`，γ＝0.5原始启动名归档于 `launch.json`。
+     - 后续飞行 Actor × 卸载 Actor 的 2×2 扩展采用 MLP / MLP、MLP / HGNN、HGNN / MLP、HGNN / HGNN 四组，先统一 MLP critic。同一 γ 下比较四组网络组合，同一网络组合下比较折扣因子。以 γ＝0.5 为例，方案部分依次为 `mlp-mlp-mlp-gamma50`、`mlp-hgnn-mlp-gamma50`、`hgnn-mlp-mlp-gamma50`、`hgnn-hgnn-mlp-gamma50`，完整名称按 §0.5.8 第4条生成。具体折扣组、训练种子和执行安排以用户确认的实验计划为准。
+     - 首版门禁二接入卸载 HGNN，门禁三再接全局 HGNN critic；比较 critic 时固定两个 Actor 和其他实验条件，名称中只替换第三个方案字段。V1.0 首版飞行网络仍为 MLP，飞行 HGNN 属后续设计与实现范围。现有 `flight_actor` 配置表示 shared / per_uav / shared_id 参数共享方式，实验名中的飞行方案字段表示规则或编码方式。
    - S4 扫负载、带宽，超边类型消融。

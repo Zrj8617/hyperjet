@@ -203,7 +203,11 @@ def run_case(settings, policy, args, label, episodes, raw_stream):
             result, following = simulator.step(flight, placements)
             positions_after = simulator.uav.positions.copy()
             episode_metrics.add(before, result, placements)
-            episode_metrics.reward += compute_reward(result, settings.scheduling.deadline_s, args.expected_arrivals)
+            episode_metrics.reward += compute_reward(
+                result, settings.scheduling.deadline_s, args.expected_arrivals,
+                reward_mode=args.reward_mode, delay_count=args.delay_count,
+                flight_energy_ref=args.flight_energy_ref,
+            )
             episode_flight.add(before, flight, positions_after)
             distances = np.linalg.norm(
                 before.ue_positions[:, None, :2] - simulator.region.centers[None, :, :], axis=2,

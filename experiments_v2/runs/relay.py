@@ -1,6 +1,8 @@
-"""接管既有G0训练，按同类任务实测内存继续四路接力。"""
+"""按独立计划或既有G0队列调度训练和绘图收尾。"""
 
 import importlib.util
+import argparse
+from datetime import datetime
 import json
 import math
 import os
@@ -8,17 +10,13 @@ from pathlib import Path
 import signal
 import subprocess
 import time
-import traceback
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "output/runs/g0_2x2x2_400_relay_1130"
-spec = importlib.util.spec_from_file_location("relay_previous", OUT / "gpu1.py")
-previous = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(previous)
-core = previous.core
 CAPACITY = 4
 GPUS = (0, 1, 2)
-MIN_MEMORY = 20 * core.GIB
+MIN_MEMORY = 20 * 2**30
 
 
 def estimate_memory(jobs):
@@ -83,6 +81,11 @@ def verify_results(state, plan):
 
 def main():
     """只暂停旧调度器，保留训练PID与原队列顺序。"""
+    global previous, core
+    spec = importlib.util.spec_from_file_location("relay_previous", OUT / "gpu1.py")
+    previous = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(previous)
+    core = previous.core
     initial = json.loads((OUT / "state.json").read_text())
     old_pid = initial["pid"]
     assert old_pid != os.getpid() and not initial["dispatch_stopped"]
@@ -189,9 +192,253 @@ def main():
         raise
 
 
+class ExistingProcess:
+    """读取被暂停协调器保留的训练进程及真实退出码。"""
+
+    def __init__(self, pid):
+        """保存接管训练的进程号。"""
+        self.pid = pid
+
+    def poll(self):
+        """从Linux进程状态读取存活状态或尚未被父进程回收的退出码。"""
+        fields = Path(f"/proc/{self.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return os.waitstatus_to_exitcode(int(fields[49])) if fields[0] == "Z" else None
+
+
+def update_job_date(job, stamp):
+    """首次启动按实际月日命名，固定命名或续训保留实验名。"""
+    if job.get("fixed_name") or "--resume" in job["command"]:
+        return
+    previous = job["name"]
+    current = previous.rsplit("_", 1)[0] + "_" + stamp
+    job["name"] = current
+    job["output"] = str(Path(job["output"]).with_name(current))
+    for field in ("command", "plot_command", "summary_plot_command"):
+        if field in job:
+            job[field] = [arg.replace(previous, current) for arg in job[field]]
+
+
+def wait_for_previous(plan, state, save, event):
+    """等待前一组训练和绘图收尾，失败时停止本组派发。"""
+    source = plan.get("after")
+    if source is None:
+        return True
+    state.update(phase="waiting", waiting_for=source)
+    event("waiting", source=source)
+    while True:
+        previous = json.loads(Path(source).read_text())
+        completed = sum(job["status"] == "completed" for job in previous["jobs"])
+        state["predecessor"] = dict(path=source, phase=previous["phase"],
+                                    completed=completed, total=len(previous["jobs"]))
+        if previous["phase"] == "completed" and completed == len(previous["jobs"]):
+            state.update(phase="training", waiting_for=None)
+            save()
+            event("predecessor_completed", source=source, jobs=completed)
+            return True
+        if previous.get("dispatch_stopped") or previous["phase"] in ("stopped", "failed"):
+            state.update(phase="dependency_failed", dispatch_stopped=True)
+            save()
+            event("dependency_failed", source=source)
+            return False
+        save()
+        time.sleep(30)
+
+
+def run_plan(path, adopt=False):
+    """执行独立队列，按实测内存逐路补位，并在完成后串行绘图。"""
+    plan = json.loads(path.read_text())
+    output = path.parent
+    state = dict(pid=os.getpid(), phase="training", jobs=plan["jobs"], groups={},
+                 dispatch_stopped=False, started_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
+    active = {}
+    held_parents = []
+    adopted_jobs = set()
+    if adopt:
+        state = json.loads((output / "state.json").read_text())
+        prior_pid = state["pid"]
+        os.kill(prior_pid, signal.SIGSTOP)
+        state = json.loads((output / "state.json").read_text())
+        held_parents = list(state.get("held_parents", []))
+        if state.get("held_parent") is not None:
+            held_parents.append(state.pop("held_parent"))
+        held_parents = sorted(set(held_parents + [prior_pid]))
+        state.update(pid=os.getpid(), held_parents=held_parents)
+        for job in state["jobs"]:
+            if job["status"] == "running":
+                job["update_seconds"] = []
+                adopted_jobs.add(job["code"])
+                active[job["code"]] = dict(process=ExistingProcess(job["pid"]),
+                                           stream=Path(job["log"]).open("a"), offset=0, tail=b"")
+        parents = {int(Path(f"/proc/{runtime['process'].pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+                   for runtime in active.values()}
+        for parent in list(held_parents):
+            if parent not in parents:
+                os.kill(parent, signal.SIGTERM)
+                os.kill(parent, signal.SIGCONT)
+                held_parents.remove(parent)
+        state["held_parents"] = held_parents
+
+    def save():
+        state["updated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+        target = output / "state.json"
+        temporary = output / "state.tmp"
+        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        temporary.replace(target)
+
+    def event(kind, **fields):
+        with (output / "events.jsonl").open("a") as stream:
+            stream.write(json.dumps(dict(time=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
+                                         kind=kind, **fields), ensure_ascii=False) + "\n")
+
+    def plot(command, log):
+        with log.open("w") as stream:
+            process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                       stdout=stream, stderr=subprocess.STDOUT,
+                                       env=dict(os.environ, CUDA_VISIBLE_DEVICES="",
+                                                OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+                                                MKL_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1"))
+            return process.wait()
+
+    save()
+    event("started", pid=os.getpid(), capacity=plan["capacity"])
+    if not wait_for_previous(plan, state, save, event):
+        return
+    while True:
+        state["capacity"] = json.loads(path.read_text())["capacity"]
+        for job in state["jobs"]:
+            if job["code"] not in active:
+                continue
+            runtime = active[job["code"]]
+            metrics = Path(job["output"]) / "seed10/metrics.jsonl"
+            if metrics.exists():
+                with metrics.open("rb") as stream:
+                    stream.seek(runtime["offset"])
+                    data = runtime["tail"] + stream.read()
+                    runtime["offset"] = stream.tell()
+                lines = data.split(b"\n")
+                runtime["tail"] = lines.pop()
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if row.get("kind") == "update":
+                        job["latest_update"] = row["update"]
+                        job["latest_update_row"] = row
+                        job.setdefault("update_seconds", []).append(row["sampling_s"] + row["update_s"])
+                        peak = row["parent_peak_rss_mb"] + row["workers_peak_rss_mb_sum"]
+                        job["observed_memory_bytes"] = math.ceil(peak * 2**20)
+                        if row["invalid_placements"] or not all(
+                            math.isfinite(row[name]) for name in
+                            ("flight_policy_loss", "placement_policy_loss", "value_loss",
+                             "flight_grad_norm", "placement_grad_norm", "critic_grad_norm")
+                        ):
+                            state["dispatch_stopped"] = True
+                            job["health_error"] = "更新包含非法放置或非有限数值"
+                    elif row.get("kind") == "evaluation":
+                        job["latest_evaluation"] = row
+            code = runtime["process"].poll()
+            if code is None:
+                continue
+            runtime["stream"].close()
+            checkpoint = Path(job["output"]) / "seed10/checkpoints/checkpoint_0200.pt"
+            complete = (code == 0 and job.get("latest_update") == 200
+                        and job.get("latest_evaluation", {}).get("update") == 200 and checkpoint.is_file())
+            job.update(status="completed" if complete else "failed", returncode=code,
+                       finished_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
+            del active[job["code"]]
+            event(job["status"], code=job["code"], pid=job["pid"], returncode=code)
+            if complete:
+                job["plot_status"] = "running"
+                save()
+                result = plot(job["plot_command"], output / f"{job['code']}-plot.log")
+                job["plot_status"] = "completed" if result == 0 else "failed"
+                job["plot_returncode"] = result
+                event("seed_plot", code=job["code"], returncode=result)
+                if "summary_plot_command" in job:
+                    result = plot(job["summary_plot_command"], output / f"{job['code']}-summary-plot.log")
+                    job["summary_plot_status"] = "completed" if result == 0 else "failed"
+                    job["summary_plot_returncode"] = result
+                    event("summary_plot", code=job["code"], returncode=result)
+            else:
+                state["dispatch_stopped"] = True
+        if held_parents and not (adopted_jobs & active.keys()):
+            for parent in held_parents:
+                os.kill(parent, signal.SIGTERM)
+                os.kill(parent, signal.SIGCONT)
+            state["held_parents"] = []
+            held_parents = []
+        for group in plan["groups"]:
+            if group["mode"] in state["groups"]:
+                continue
+            members = [j for j in state["jobs"] if j["mode"] == group["mode"]]
+            if all(j["status"] == "completed" for j in members):
+                state["groups"][group["mode"]] = dict(status="running")
+                save()
+                command = list(group["command"])
+                first, last = command.index("--run") + 1, command.index("--seed")
+                command[first:last] = [j["output"] for j in members] + ([plan["reference"]] if plan.get("reference") else [])
+                state["groups"][group["mode"]]["command"] = command
+                result = plot(command, output / f"{group['mode']}-plot.log")
+                state["groups"][group["mode"]].update(
+                    status="completed" if result == 0 else "failed", returncode=result)
+                event("group_plot", mode=group["mode"], returncode=result)
+        running = [j for j in state["jobs"] if j["status"] == "running"]
+        pending = [j for j in state["jobs"] if j["status"] == "queued"]
+        state["waiting_for"] = None
+        # 默认等首批更新后补位；整组启动计划直接补到并发上限。
+        ready = plan.get("launch_together", False) or all(j.get("latest_update", 0) >= 1 for j in running)
+        if pending and ready and len(active) < state["capacity"] and not state["dispatch_stopped"]:
+            job = pending[0]
+            available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                                 if line.startswith("MemAvailable:"))) * 1024
+            estimate = job["expected_memory_bytes"]
+            observed = [j["observed_memory_bytes"] for j in state["jobs"]
+                        if j["architecture"] == job["architecture"] and "observed_memory_bytes" in j]
+            if observed:
+                estimate = max(estimate, max(observed) + 2**30)
+            state["memory_available_bytes"] = available
+            gpu = None
+            for candidate in sorted(plan["gpus"], key=lambda g: sum(j.get("gpu") == g for j in running)):
+                free = int(subprocess.check_output([
+                    "nvidia-smi", "-i", str(candidate), "--query-gpu=memory.free",
+                    "--format=csv,noheader,nounits"], text=True).strip())
+                if free >= plan["gpu_free_mb"]:
+                    gpu = candidate
+                    break
+            if available - estimate < plan["memory_reserve_bytes"]:
+                state["waiting_for"] = "等待内存释放"
+            elif gpu is None:
+                state["waiting_for"] = "等待GPU显存"
+            else:
+                update_job_date(job, datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%m%d"))
+                target = Path(job["output"]) / "seed10"
+                if target.exists() and "--resume" not in job["command"]:
+                    raise FileExistsError(target)
+                stream = Path(job["log"]).open("a" if "--resume" in job["command"] else "w")
+                process = subprocess.Popen(
+                    job["command"], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), OMP_NUM_THREADS="1",
+                             OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", PYTHONUNBUFFERED="1",
+                             PYTHONDONTWRITEBYTECODE="1"))
+                active[job["code"]] = dict(process=process, stream=stream, offset=0, tail=b"")
+                job.update(status="running", pid=process.pid, gpu=gpu,
+                           started_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
+                event("launched", code=job["code"], pid=process.pid, gpu=gpu, command=job["command"])
+        save()
+        if not active and (not pending or state["dispatch_stopped"]):
+            break
+        time.sleep(2)
+    state["phase"] = "stopped" if state["dispatch_stopped"] else "completed"
+    save()
+
+
 if __name__ == "__main__":
-    try:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--adopt", action="store_true")
+    options = parser.parse_args()
+    if options.plan is not None:
+        run_plan(options.plan, options.adopt)
+    else:
         main()
-    except Exception:
-        core.event("relay_error", traceback=traceback.format_exc())
-        raise

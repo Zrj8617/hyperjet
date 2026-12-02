@@ -22,16 +22,18 @@ SEGMENT_FIELDS = (
 )
 
 
-def load_seed_rows(run):
+def load_seed_rows(run, seed=None, max_update=None):
     """按 seed 读取新格式 metrics.jsonl。"""
     rows = {}
-    for seed in sorted(run.glob("seed*")):
+    for seed_path in sorted(run.glob("seed*" if seed is None else f"seed{seed}")):
         kinds = {}
-        with (seed / "metrics.jsonl").open(encoding="utf-8") as stream:
+        with (seed_path / "metrics.jsonl").open(encoding="utf-8") as stream:
             for line in stream:
                 row = json.loads(line)
+                if max_update is not None and row.get("update", 0) > max_update:
+                    continue
                 kinds.setdefault(row["kind"], []).append(row)
-        rows[seed.name] = kinds
+        rows[seed_path.name] = kinds
     return rows
 
 
@@ -586,6 +588,8 @@ def main():
     """读取正式实验，绘制学习曲线或飞行分段对比。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, nargs="+")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--max-update", type=int)
     parser.add_argument("--baselines", type=Path)
     parser.add_argument("--references", type=Path, nargs="+")
     parser.add_argument("--segments", type=Path, nargs="+")
@@ -596,7 +600,7 @@ def main():
     convergence = {}
     if options.run:
         (options.output / "figures").mkdir(exist_ok=True)
-        runs = [(path.name, load_seed_rows(path)) for path in options.run]
+        runs = [(path.name, load_seed_rows(path, options.seed, options.max_update)) for path in options.run]
         reference_paths = ([options.baselines / "summary.json"] if options.baselines else [])
         reference_paths += options.references or []
         baselines = load_references(reference_paths)

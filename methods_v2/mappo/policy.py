@@ -18,25 +18,34 @@ class FlightActor(nn.Module):
         super().__init__()
         self.mode = args.flight_actor
         self.uav_count = uav_count
+        self.observation_mode = getattr(args, "observation_mode", "train")
         if self.mode == "per_uav":
             self.bases = nn.ModuleList([
-                MLPBase(observation_dim, args) for _ in range(uav_count)
+                nn.Identity() if self.observation_mode == "raw" else MLPBase(observation_dim, args)
+                for _ in range(uav_count)
             ])
+            if self.observation_mode == "frozen":
+                self.bases.requires_grad_(False)
+            encoded_dim = observation_dim if self.observation_mode == "raw" else args.hidden_size
             self.flights = nn.ModuleList([
-                DiagGaussian(args.hidden_size, 2, args.gain) for _ in range(uav_count)
+                DiagGaussian(encoded_dim, 2, args.gain) for _ in range(uav_count)
             ])
         else:
             inputs = observation_dim + uav_count if self.mode == "shared_id" else observation_dim
-            self.base = MLPBase(inputs, args)
-            self.flight = DiagGaussian(args.hidden_size, 2, args.gain)
+            self.base = nn.Identity() if self.observation_mode == "raw" else MLPBase(inputs, args)
+            if self.observation_mode == "frozen":
+                self.base.requires_grad_(False)
+            encoded_dim = inputs if self.observation_mode == "raw" else args.hidden_size
+            self.flight = DiagGaussian(encoded_dim, 2, args.gain)
 
     def forward(self, observations):
         """返回全部 UAV 的联合批量对角高斯分布。"""
         if self.mode == "per_uav":
-            distributions = [
-                flight(base(observations[index::self.uav_count]))
-                for index, (base, flight) in enumerate(zip(self.bases, self.flights))
-            ]
+            hidden = [base(observations[index::self.uav_count])
+                      for index, base in enumerate(self.bases)]
+            if self.observation_mode == "detach":
+                hidden = [value.detach() for value in hidden]
+            distributions = [flight(value) for flight, value in zip(self.flights, hidden)]
             return FixedNormal(
                 torch.stack([distribution.mean for distribution in distributions], dim=1).reshape(-1, 2),
                 torch.stack([distribution.stddev for distribution in distributions], dim=1).reshape(-1, 2),
@@ -47,7 +56,10 @@ class FlightActor(nn.Module):
                 self.uav_count, dtype=observations.dtype, device=observations.device,
             ).repeat(observations.shape[0] // self.uav_count, 1)
             inputs = torch.cat((observations, identity), dim=-1)
-        return self.flight(self.base(inputs))
+        hidden = self.base(inputs)
+        if self.observation_mode == "detach":
+            hidden = hidden.detach()
+        return self.flight(hidden)
 
     def log_std_values(self):
         """以 UAV × 两分量的统一形状返回 log_std。"""
@@ -94,8 +106,13 @@ class PlacementActor(nn.Module):
     def __init__(self, observation_dim, task_dim, args):
         """创建放置策略网络。"""
         super().__init__()
-        self.base = MLPBase(observation_dim, args)
-        self.scorer = MLPBase(args.hidden_size + task_dim, args)
+        self.observation_mode = getattr(args, "observation_mode", "train")
+        self.base = (nn.Identity() if self.observation_mode == "raw"
+                     else MLPBase(observation_dim, args))
+        if self.observation_mode == "frozen":
+            self.base.requires_grad_(False)
+        encoded_dim = observation_dim if self.observation_mode == "raw" else args.hidden_size
+        self.scorer = MLPBase(encoded_dim + task_dim, args)
         self.placement = Categorical(args.hidden_size, args.gain)
 
     def forward(self, observations, task_features, owners, available_actions):
@@ -103,6 +120,8 @@ class PlacementActor(nn.Module):
         if len(owners) == 0:
             return None
         hidden = self.base(observations)
+        if self.observation_mode == "detach":
+            hidden = hidden.detach()
         task_hidden = hidden.index_select(0, owners).unsqueeze(1).expand(
             -1, task_features.shape[1], -1,
         )
@@ -210,7 +229,9 @@ def checkpoint_args(values):
                                    critic="mlp", device="cpu",
                                    hgnn_num_layers=1, hgnn_relation_split=False,
                                    hgnn_relation_nonlinear=False, flight_encoder="mlp",
-                                   flight_chunk_size=512) | values))
+                                   flight_chunk_size=512, observation_mode="train",
+                                   reward_mode="delay", delay_count=60.0,
+                                   flight_energy_ref=960.0) | values))
 
 
 class Policy:

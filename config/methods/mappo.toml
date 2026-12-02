@@ -44,6 +44,8 @@ flight_encoder = "mlp"
 flight_chunk_size = 512
 # 放置 actor 编码方式，可选 mlp 或 hgnn。
 placement_actor = "mlp"
+# MLP Actor前置观测处理，可选train、raw、detach、frozen。
+observation_mode = "train"
 # 卸载 HGNN 打分头是否直连局部观测与完整任务特征。
 placement_direct_obs = false
 # critic 编码方式，可选 mlp 或 hgnn。
@@ -61,6 +63,12 @@ episodes_per_update = 32
 rollout_workers = 32
 # 每时隙期望到达的 DAG 数，用于奖励缩放。
 expected_arrivals = 19.5
+# 奖励方式：delay为原纯时延，energy为时延与飞行能耗各0.5。
+reward_mode = "delay"
+# 能耗版时延归一化的固定DAG参考数量。
+delay_count = 60.0
+# 能耗版团队每时隙飞行能耗参考值，单位：J。
+flight_energy_ref = 960.0
 # 训练场景及方法随机流的种子。
 train_seed = 0
 # 固定评估集的场景种子。
