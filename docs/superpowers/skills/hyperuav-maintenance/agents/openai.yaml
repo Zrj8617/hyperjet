@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyperUAV四线维护"
+  short_description: "维护主线实验、论文复现、机制检查和创新候选的进度、交接及分表登记，保留证据边界"
+  default_prompt: "请用 $hyperuav-maintenance 接手或更新当前工作所属线路的进度、结果记录与交接。"
