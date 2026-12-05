@@ -32,14 +32,17 @@ from methods_v2.hypergraph.graph import GraphBuilder
 from methods_v2.hypergraph.partition import partition_graph
 
 
-def build_graph_inputs(snapshot, features, builder):
-    """仅为有任务的 owner 建图，保存原任务顺序映射和候选节点索引。"""
+def build_graph_inputs(snapshot, features, builder, *, flight_graphs=None):
+    """只取有任务的 UAV 局部图，保存任务顺序和候选节点索引。"""
     graphs, indices, candidates = [], [], []
     task_order = {key: i for i, key in enumerate(features.keys)}
     dags = {dag.id: dag for dag in snapshot.new_dags}
     for owner in np.unique(features.owners):
-        graph = builder.build_local(snapshot, int(owner), features)
-        graph, _ = partition_graph(graph, builder.edges["partition"])
+        if flight_graphs is None:
+            graph = builder.build_local(snapshot, int(owner), features)
+            graph, _ = partition_graph(graph, builder.edges["partition"])
+        else:
+            graph = flight_graphs[owner]
         graphs.append(graph)
         indices.append(np.array([task_order[key] for key in graph.task_keys], dtype=np.int64))
         nodes = np.full((len(graph.task_keys), len(snapshot.uav_positions) + 1), -1, dtype=np.int64)
@@ -82,6 +85,8 @@ def initialize_worker(settings, args):
     global worker_state
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)
     torch.set_num_threads(1)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
     simulator = Simulator(settings)
     builder = FeatureBuilder(settings, ERS(simulator.router, settings), args.user_info)
     with torch.random.fork_rng(devices=[]):
@@ -136,7 +141,9 @@ def collect_episode(job):
         if policy.flight == "actor" and policy.flight_encoder == "hgnn":
             global_inputs.update(build_flight_inputs(snapshot, features, graph_builder))
         if policy.placement_mode == "hgnn" and args.placement == "actor":
-            graph_inputs = build_graph_inputs(snapshot, features, graph_builder)
+            graph_inputs = build_graph_inputs(
+                snapshot, features, graph_builder, flight_graphs=global_inputs.get("flight_graphs"),
+            )
             action, sample, value = policy.act(features, generator, deterministic=deterministic,
                                                 graph_inputs=graph_inputs, **global_inputs)
         else:
@@ -503,6 +510,7 @@ def main():
             args.evaluation_interval = 2
         options.updates = 2
     torch.set_num_threads(args.training_threads)
+    torch.set_num_interop_threads(1)
     settings = load_settings(options.config)
     if options.command == "train":
         name = options.name
@@ -531,6 +539,7 @@ def main():
     (seed_output / "checkpoints").mkdir(parents=True, exist_ok=True)
     (output / "figures").mkdir(parents=True, exist_ok=True)
     copy_config(options.config, options.method_config, output, args)
+    copy_config(options.config, options.method_config, seed_output, args)
     metrics_path = seed_output / "metrics.jsonl"
     mode = "a" if options.resume is not None else "w"
     with metrics_path.open(mode, encoding="utf-8") as log:
