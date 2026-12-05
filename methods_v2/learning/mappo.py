@@ -22,7 +22,7 @@ def huber_loss(error, delta):
 
 def _scalar(value):
     """CPU沿用原标量统计，GPU诊断延迟到整批更新后读取。"""
-    return value.detach() if value.is_cuda else value.item()
+    return (value.detach() if value.is_cuda else value.item()) if torch.is_tensor(value) else value
 
 
 def _move_batch(value, device):
@@ -104,12 +104,13 @@ class MAPPO:
         self._events.append((stage, started, ended))
         return 0.0
 
-    def cal_value_loss(self, values, predictions, returns):
-        """每个 minibatch 更新一次 ValueNorm，并计算裁剪价值损失。"""
+    def cal_value_loss(self, values, predictions, returns, update_stats=True):
+        """计算裁剪价值损失，可复用调用方已更新的归一化统计。"""
         clipped = predictions + (values - predictions).clamp(
             -self.args.clip_param, self.args.clip_param,
         )
-        self.value_normalizer.update(returns)
+        if update_stats:
+            self.value_normalizer.update(returns)
         targets = self.value_normalizer.normalize(returns)
         return torch.max(
             huber_loss(targets - values, self.args.huber_delta),
@@ -120,7 +121,8 @@ class MAPPO:
         """每批更新一次 ValueNorm，按时隙分块累积价值梯度并统一更新。"""
         started = self._start_timer()
         returns = batch["returns"]
-        self.value_normalizer.update(returns)
+        if not batch.get("replay", False):
+            self.value_normalizer.update(returns)
         targets = self.value_normalizer.normalize(returns)
         total = len(returns)
         value_loss = targets.new_zeros(())
@@ -250,7 +252,7 @@ class MAPPO:
             critic_optimizer_memory = critic_profile["optimizer_memory"]
         else:
             value_forward_started = self._start_timer()
-            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"], update_stats=not batch.get("replay",False))
             forward_s += self._stop_timer(value_forward_started, "forward")
             value_forward_memory = process_memory()
 
@@ -362,7 +364,7 @@ class MAPPO:
         else:
             value_forward_started = self._start_timer()
             values = self.policy.critic(batch["states"])
-            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"], update_stats=not batch.get("replay",False))
             forward_s += self._stop_timer(value_forward_started, "forward")
             memory = process_memory()
             forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
@@ -529,7 +531,8 @@ class MAPPO:
                                            for stage in ("forward", "backward", "optimizer")))
         else:
             value_forward_started = self._start_timer()
-            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"])
+            value_loss = self.cal_value_loss(values, batch["value_preds"], batch["returns"],
+                                                 update_stats=not batch.get("replay", False))
             forward_s += self._stop_timer(value_forward_started, "forward")
             memory = process_memory()
             forward_rss_mb = max(forward_rss_mb, memory["rss_mb"])
@@ -588,6 +591,50 @@ class MAPPO:
         if self.policy.flight == "follow":
             return self.ppo_update_placement(batch)
         return self.ppo_update_full(batch)
+
+    def train_replay(self, batch):
+        """重算单步 TD，按配置更新学习分支，归一化统计只更新一次。"""
+        started = perf_counter()
+        next_graphs = batch.pop("next_global_graphs", None)
+        if next_graphs is not None:
+            batch["next_critic_chunks"] = [self.policy.critic.prepare_graph(next_graphs[i:i+self.critic_chunk_size])
+                                           for i in range(0,len(next_graphs),self.critic_chunk_size)]
+        self.policy.prepare_batch(batch, self.critic_chunk_size)
+        if self.device.type == "cuda":
+            batch = _move_batch(batch, self.device)
+        if self.device.type == "cuda": torch.cuda.synchronize(self.device)
+        self.replay_transfer_s = perf_counter() - started
+        with torch.no_grad():
+            def value_at(next_state=False):
+                if self.policy.critic_mode == "hgnn":
+                    if not next_state:
+                        return torch.cat([self.policy.evaluate_values(batch,i,min(i+self.critic_chunk_size,len(batch["returns"])))
+                                          for i in range(0,len(batch["returns"]),self.critic_chunk_size)])
+                    return torch.cat([self.policy.critic.forward_graph(graph,batch["next_global_stats"][j*self.critic_chunk_size:(j+1)*self.critic_chunk_size])
+                                      for j,graph in enumerate(batch["next_critic_chunks"])])
+                return self.policy.critic(batch["next_states" if next_state else "states"])
+            mean, variance = self.value_normalizer.running_mean_var()
+            current, following = value_at(), value_at(True)
+            values = current * variance.sqrt() + mean
+            targets = batch["rewards"] + self.args.gamma * (1-batch["dones"])*(following*variance.sqrt()+mean)
+            advantages = targets-values
+            self.replay_targets, self.replay_values = targets.detach(), values.detach()
+            advantages = (advantages-advantages.mean())/(advantages.std(unbiased=False)+1e-5)
+            self.value_normalizer.update(targets)
+            batch.update(returns=targets, value_preds=current, replay=True)
+            agents = batch["observations"].shape[0] // len(targets)
+            if self.joint:
+                batch["flight_advantages"] = advantages.repeat_interleave(agents,dim=0)
+                batch["placement_advantages"] = advantages.repeat_interleave(batch["task_counts"],dim=0)
+            else:
+                counts = agents if self.policy.flight == "actor" else batch["task_counts"]
+                batch["advantages"] = advantages.repeat_interleave(counts,dim=0)
+        totals = {}
+        for _ in range(self.args.ppo_epoch):
+            losses, _ = self.ppo_update(batch)
+            for key,value in losses.items(): totals[key] = totals.get(key,0.0)+float(value)
+            self._events.clear()
+        return {key:value/self.args.ppo_epoch for key,value in totals.items()}
 
     def train(self, buffer, rng):
         """归一化团队优势、释放原始缓存，再执行多轮 PPO minibatch 更新。"""

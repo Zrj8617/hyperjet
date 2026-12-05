@@ -115,6 +115,20 @@ class PlacementRolloutBuffer(RolloutBuffer):
             yield batch
 
 
+def pack_joint_samples(samples):
+    """按时隙拼接双 Actor 输入，并修正任务所属观测行号。"""
+    agents = samples[0]["observations"].shape[0]
+    names = ("observations", "flight", "flight_log_probs", "task_features",
+             "available_actions", "placements", "placement_log_probs")
+    batch = {name: torch.from_numpy(np.concatenate([s[name] for s in samples]))
+             for name in names}
+    batch["owners"] = torch.from_numpy(np.concatenate([
+        s["owners"] + i * agents for i, s in enumerate(samples)
+    ]))
+    batch["states"] = torch.from_numpy(np.stack([s["state"] for s in samples]))
+    return batch
+
+
 class JointRolloutBuffer(RolloutBuffer):
     """用同一批时隙样本组装飞行、放置和团队价值数据。"""
 
@@ -128,20 +142,7 @@ class JointRolloutBuffer(RolloutBuffer):
             agents = samples[0]["observations"].shape[0]
             task_counts = [len(sample["owners"]) for sample in samples]
 
-            batch = {name: torch.from_numpy(np.concatenate([
-                sample[name] for sample in samples
-            ])) for name in (
-                "observations", "flight", "flight_log_probs",
-                "task_features", "available_actions", "placements",
-                "placement_log_probs",
-            )}
-            batch["owners"] = torch.from_numpy(np.concatenate([
-                sample["owners"] + slot_index * agents
-                for slot_index, sample in enumerate(samples)
-            ]))
-            batch["states"] = torch.from_numpy(np.stack([
-                sample["state"] for sample in samples
-            ]))
+            batch = pack_joint_samples(samples)
             batch["value_preds"] = torch.from_numpy(self.value_preds[indices])
             batch["returns"] = torch.from_numpy(self.returns[indices])
             batch["flight_advantages"] = torch.from_numpy(np.repeat(
