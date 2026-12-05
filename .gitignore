@@ -17,6 +17,7 @@ checkpoints/
 *.pth
 
 # 临时文件
+/tmp/
 *.tmp
 *.log
 *.out
