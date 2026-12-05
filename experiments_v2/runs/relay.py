@@ -67,6 +67,7 @@ def verify_results(state, plan):
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
                      OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                     NUMEXPR_NUM_THREADS="1",
                      CUDA_VISIBLE_DEVICES=""),
         )
         state["verification"]["pid"] = process.pid
@@ -244,7 +245,7 @@ def wait_for_previous(plan, state, save, event):
         time.sleep(30)
 
 
-def run_plan(path, adopt=False):
+def run_plan(path, adopt=False, nice=None):
     """执行独立队列，按实测内存逐路补位，并在完成后串行绘图。"""
     plan = json.loads(path.read_text())
     output = path.parent
@@ -296,7 +297,8 @@ def run_plan(path, adopt=False):
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        env=dict(os.environ, CUDA_VISIBLE_DEVICES="",
                                                 OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
-                                                MKL_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1"))
+                                                MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
+                                                PYTHONDONTWRITEBYTECODE="1"))
             return process.wait()
 
     save()
@@ -309,7 +311,7 @@ def run_plan(path, adopt=False):
             if job["code"] not in active:
                 continue
             runtime = active[job["code"]]
-            metrics = Path(job["output"]) / "seed10/metrics.jsonl"
+            metrics = Path(job["output"]) / f"seed{job['seed']}/metrics.jsonl"
             if metrics.exists():
                 with metrics.open("rb") as stream:
                     stream.seek(runtime["offset"])
@@ -340,7 +342,7 @@ def run_plan(path, adopt=False):
             if code is None:
                 continue
             runtime["stream"].close()
-            checkpoint = Path(job["output"]) / "seed10/checkpoints/checkpoint_0200.pt"
+            checkpoint = Path(job["output"]) / f"seed{job['seed']}/checkpoints/checkpoint_0200.pt"
             complete = (code == 0 and job.get("latest_update") == 200
                         and job.get("latest_evaluation", {}).get("update") == 200 and checkpoint.is_file())
             job.update(status="completed" if complete else "failed", returncode=code,
@@ -387,6 +389,17 @@ def run_plan(path, adopt=False):
         state["waiting_for"] = None
         # 默认等首批更新后补位；整组启动计划直接补到并发上限。
         ready = plan.get("launch_together", False) or all(j.get("latest_update", 0) >= 1 for j in running)
+        if pending and pending[0].get("after"):
+            source = pending[0]["after"]
+            dependency = json.loads(Path(source).read_text())
+            if dependency.get("dispatch_stopped") or dependency["phase"] in ("stopped", "failed"):
+                state["dispatch_stopped"] = True
+                event("dependency_failed", code=pending[0]["code"], source=source)
+            if dependency["phase"] != "completed" or not all(
+                job["status"] == "completed" for job in dependency["jobs"]
+            ):
+                ready = False
+                state["waiting_for"] = source
         if pending and ready and len(active) < state["capacity"] and not state["dispatch_stopped"]:
             job = pending[0]
             available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
@@ -398,7 +411,7 @@ def run_plan(path, adopt=False):
                 estimate = max(estimate, max(observed) + 2**30)
             state["memory_available_bytes"] = available
             gpu = None
-            for candidate in sorted(plan["gpus"], key=lambda g: sum(j.get("gpu") == g for j in running)):
+            for candidate in sorted(job.get("gpus", plan["gpus"]), key=lambda g: sum(j.get("gpu") == g for j in running)):
                 free = int(subprocess.check_output([
                     "nvidia-smi", "-i", str(candidate), "--query-gpu=memory.free",
                     "--format=csv,noheader,nounits"], text=True).strip())
@@ -411,20 +424,24 @@ def run_plan(path, adopt=False):
                 state["waiting_for"] = "等待GPU显存"
             else:
                 update_job_date(job, datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%m%d"))
-                target = Path(job["output"]) / "seed10"
+                target = Path(job["output"]) / f"seed{job['seed']}"
                 if target.exists() and "--resume" not in job["command"]:
                     raise FileExistsError(target)
                 stream = Path(job["log"]).open("a" if "--resume" in job["command"] else "w")
+                command = job["command"]
+                if nice is not None:
+                    command = ["nice", "-n", str(nice), *command]
                 process = subprocess.Popen(
-                    job["command"], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                    command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
                     stderr=subprocess.STDOUT, start_new_session=True,
                     env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), OMP_NUM_THREADS="1",
-                             OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", PYTHONUNBUFFERED="1",
+                             OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
+                             PYTHONUNBUFFERED="1",
                              PYTHONDONTWRITEBYTECODE="1"))
                 active[job["code"]] = dict(process=process, stream=stream, offset=0, tail=b"")
                 job.update(status="running", pid=process.pid, gpu=gpu,
                            started_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
-                event("launched", code=job["code"], pid=process.pid, gpu=gpu, command=job["command"])
+                event("launched", code=job["code"], pid=process.pid, gpu=gpu, command=command)
         save()
         if not active and (not pending or state["dispatch_stopped"]):
             break
@@ -437,8 +454,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--adopt", action="store_true")
+    parser.add_argument("--nice", type=int, choices=range(20), metavar="0-19",
+                        help="独立队列启动训练时的 nice 增量，例如 --nice 15")
     options = parser.parse_args()
     if options.plan is not None:
-        run_plan(options.plan, options.adopt)
+        run_plan(options.plan, options.adopt, options.nice)
     else:
+        if options.nice is not None:
+            parser.error("--nice 需要 --plan")
         main()
