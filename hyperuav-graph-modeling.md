@@ -6,15 +6,17 @@
 
 - GitHub：[Zrj8617/hyperjet](https://github.com/Zrj8617/hyperjet)。
 - 当前本地分支对应页面：[param-realign-20260914](https://github.com/Zrj8617/hyperjet/tree/param-realign-20260914)。
+- 本文在线链接：[GNN/HGNN 方案文档](https://github.com/Zrj8617/hyperjet/blob/param-realign-20260914/hyperuav-graph-modeling.md)。
+- 本次已同步代码版本：[672caea](https://github.com/Zrj8617/hyperjet/tree/672caea1c54acdbd98f10cb06d21e13be9bde398)。
 - 本地编辑源：`D:\CodeFile\HyperUAV-zdq`。
 - 服务器执行副本：`/data2/zrj2025/HyperUAV-zdq`。
-- 协作规则：[AGENTS.md](AGENTS.md)。
-- 唯一需求：[环境与方法需求](docs/superpowers/specs/2026-10-10-hyperuav-env-rebuild-requirements-draft.md)，重点是 §0.5.3、§0.5.8、§0.5.11。
-- 进展入口：[现状文档](hyperuav-new-route-status.md)。
+- 协作规则：[AGENTS.md](https://github.com/Zrj8617/hyperjet/blob/param-realign-20260914/AGENTS.md)。
+- 唯一需求：[环境与方法需求](https://github.com/Zrj8617/hyperjet/blob/param-realign-20260914/docs/superpowers/specs/2026-10-10-hyperuav-env-rebuild-requirements-draft.md)，重点是 §0.5.3、§0.5.8、§0.5.11。
+- 进展入口：[现状文档](https://github.com/Zrj8617/hyperjet/blob/param-realign-20260914/hyperuav-new-route-status.md)。
 
 本文是本次讨论方案的便于分享版本，不替代唯一需求文档，也不作为第二份路线总表。普通 GNN 对照是本次提出的建议，原需求尚未明确安排。目录按原约定保持 `methods_v2/hypergraph/`。
 
-GitHub 链接不代表已经包含本地最新修改。创建本文时，本地存在未提交的双 Actor、训练性能修复及文档修改；同步是否完成以实际 Git 操作结果为准，不能仅凭已有 HEAD 判断完整实验版本。
+2026-11-16 用户提供的成功推送记录确认：提交 `672caea` 已同步到 GitHub 的 `param-realign-20260914` 分支，包含此前本地的双 Actor、训练性能修复、实验记录和本方案。以上分支链接显示后续更新，固定版本链接用于查看本次代码快照；该记录不表示服务器实验版本也已切换。
 
 ## 1. 目标与三组对照
 
