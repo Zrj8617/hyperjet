@@ -1,9 +1,11 @@
 # Clean Model Boundary
 
+> 本目录是保留的旧路线代码。下文仅说明历史实现；当前主线入口见仓库根目录 [README](../README.md)，旧设计已归档。
+
 The HyperUAV clean mainline uses a small, explicit model surface. The model
 modules in this folder should be interpreted through the clean design document:
 
-- `docs/hyperuav_clean_mainline_design.md`
+- 历史设计：本地Git tag `pre-doc-cleanup-20261205` 中的 `docs/hyperuav_clean_mainline_design.md`，按原路径读取；工作区旧副本已清理。
 
 ## Clean Model Modules
 

@@ -22,7 +22,7 @@
 - config/dag.toml
 - config/channel.toml
 - config/scheduling.toml
-- docs/superpowers/plans/2026-10-14-hyperuav-env-gate1.md
+- docs/superpowers/plans/2026-10-14-hyperuav-env-gate1.md（工作区旧副本已清理，原文按此路径保存在本地Git tag `pre-doc-cleanup-20261205`）
 - 本报告
 - docs/superpowers/reports/2026-10-14-hyperuav-env-gate1-result.json
 

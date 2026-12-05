@@ -1,78 +1,16 @@
-# HyperUAV Clean Mainline
+# HyperUAV
 
-This repository is currently organized around the HyperUAV clean mainline.
-The authoritative design document is:
+先读 [AGENTS.md](AGENTS.md)，再按本次工作选择入口：
 
-- `docs/hyperuav_clean_mainline_design.md`
+| 工作 | 进度与交接 |
+|---|---|
+| 主线训练、基线、消融和正式比较 | [新路线现状](hyperuav-new-route-status.md) |
+| HH-MRL论文复现 | [复现现状](hhmrl-reproduction-status.md) |
+| 已有实验的机制疑问与验证 | [机制检查现状](hyperuav-diagnostics-status.md) |
+| 创新候选、方法差异与证据整理 | [创新点现状](hyperuav-ideas-status.md) |
 
-If older code, old README content, or older specs disagree with that document,
-the clean mainline design document wins.
+主线当前方案只维护在[唯一需求文档](docs/superpowers/specs/2026-10-10-hyperuav-env-rebuild-requirements-draft.md)。[统一Excel](docs/superpowers/reports/experiments.xlsx)分表记录正式结果、机制检查摘要、问题清单、复现入口和创新候选；具体用法见表内“填写说明”。
 
-## Current Status
+代码、文档、项目skill和Excel在本地维护，训练及原始产物在服务器；执行入口和范围以对应现状及用户当前任务为准。目录与记录的使用方式见[文档导航](docs/README.md)，本文件不复制实验进度或另定研究方案。
 
-The T1-T10 clean skeleton has been implemented and committed. The implemented
-scope includes:
-
-- clean scenario parameters and clean-only configuration;
-- clean task lifecycle and slot/service-position semantics;
-- ready-set freezing, assignment buffer, and temporary reservation boundaries;
-- task-only `GraphSnapshot`, clean hyperedge/incidence representation, and
-  minimal incidence-matrix HGNN module;
-- clean movement actor, offloading actor structures, centralized critic/PPO
-  record/loss helpers;
-- clean reward accounting, metrics tracking, and end-to-end smoke coverage.
-
-The non-torch smoke path passes in the current local bundled Python runtime.
-That runtime does not have `torch`, so local training cannot start here yet.
-Before training, switch to a torch-enabled Python environment and rerun the
-model smoke checks that are skipped without torch.
-
-## Recommended Smoke Checks
-
-Use the same Python environment you plan to train with.
-
-```bash
-python scripts/smoke_clean_env.py
-python scripts/smoke_clean_execution.py
-python scripts/smoke_clean_graph.py
-python scripts/smoke_clean_reward_metrics.py
-python scripts/smoke_clean_offloading_actor.py
-python scripts/smoke_clean_ppo.py
-python scripts/smoke_clean_end_to_end.py
-```
-
-In a torch-enabled environment, also run:
-
-```bash
-python scripts/smoke_clean_hgnn.py
-python scripts/smoke_clean_movement_actor.py
-python scripts/smoke_clean_offloading_actor.py
-python scripts/smoke_clean_ppo.py
-python scripts/smoke_clean_end_to_end.py
-```
-
-Without torch, the HGNN/actor/critic/PPO forward checks are expected to skip;
-that is not a failure of the non-torch environment logic.
-
-## Clean Mainline Entrypoints
-
-The current clean mainline validation entrypoints are the `scripts/smoke_clean_*`
-scripts listed above. A clean training entrypoint has not been finalized yet.
-
-The old `main.py`, `train.py`, `tune.py`, legacy MAPPO, legacy HGNN scheduler,
-and old experiment scripts are not clean mainline entrypoints. They may remain
-in the repository as legacy paths, but they must not be used to validate or run
-the clean mainline unless they are explicitly migrated to the clean design.
-
-## Main Clean Modules
-
-- Environment: `environment/env.py`
-- Task lifecycle: `environment/dag_tasks.py`
-- Executor: `environment/task_execution.py`
-- Assignment/reservation helpers: `environment/assignment.py`
-- Task graph snapshot: `environment/graph_builder.py`
-- Reward and metrics: `environment/metrics.py`
-- Clean HGNN: `marl_models/hgnn/clean_incidence.py`
-- Movement actor: `marl_models/mappo/clean_movement_actor.py`
-- Offloading actor: `marl_models/mappo/clean_offloading_actor.py`
-- Centralized critic/PPO helpers: `marl_models/mappo/clean_ppo.py`
+已清理的旧路线说明和历史执行提示词按原路径保存在本地Git tag `pre-doc-cleanup-20261205`（`ff58de6`），工作区不再保留archive目录。无Git备份的旧工作簿副本和两个压缩包已移到 `D:\CodeFile\HyperUAV-local-backup\archive-untracked\`；[stationary提示词](docs/superpowers/plans/2026-11-18-stationary.md)保留在plans目录。原 `environment/`、`marl_models/`、`scripts/` 等旧代码仍按既定切换安排保留，不作为新路线默认入口。
