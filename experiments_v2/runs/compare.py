@@ -145,7 +145,8 @@ def main():
     options = parser.parse_args()
     output = options.output
     output.mkdir(parents=True, exist_ok=True)
-    (output / "figures").mkdir(exist_ok=True)
+    figure_output = output / "figures"
+    figure_output.mkdir(exist_ok=True)
     status_lines = options.relay.read_text().splitlines()
     tasks = {}
     for line in status_lines:
@@ -307,17 +308,17 @@ def main():
         comparisons.append(result)
         comparison_rows.extend(details)
     runs = [(f"Joint gamma={tasks[name, 10]['gamma']}", all_rows[name]) for name in joint_names]
-    figures = [plot.save_evaluation(output, runs, baselines, "average_delay_s", "Evaluation delay / s", "evaluation_delay.png"),
-               plot.save_evaluation(output, runs, baselines, "on_time_rate", "On-time rate (fraction)", "evaluation_on_time.png"),
-               plot.save_coverage(output, runs, baselines), plot.save_health(output, runs)]
-    figure, _ = plot.save_convergence(output, runs, {})
+    figures = [plot.save_evaluation(figure_output, runs, baselines, "average_delay_s", "Evaluation delay / s", "evaluation_delay.png"),
+               plot.save_evaluation(figure_output, runs, baselines, "on_time_rate", "On-time rate (fraction)", "evaluation_on_time.png"),
+               plot.save_coverage(figure_output, runs, baselines), plot.save_health(figure_output, runs)]
+    figure, _ = plot.save_convergence(figure_output, runs, {})
     figures.append(figure)
     segment_paths = [ROOT / "output/checks/replay" / n / "summary.json"
                      for n in joint_names + ["s2-gamma50_1113", "s1-heftuav_1111"]]
     available = [p for p in segment_paths if p.exists()]
     if available:
-        figures.append(plot.save_segments(output, available))
-    figures.append(plot.save_matched(output, [(tasks[n, 10]["gamma"], all_rows[n], all_rows[old])
+        figures.append(plot.save_segments(figure_output, available))
+    figures.append(plot.save_matched(figure_output, [(tasks[n, 10]["gamma"], all_rows[n], all_rows[old])
                                             for n, old in zip(joint_names, OLD_NAMES[:3])]))
     write_csv(output / "final_evaluation.csv", final_rows)
     write_csv(output / "evaluation_episodes.csv", episode_rows)

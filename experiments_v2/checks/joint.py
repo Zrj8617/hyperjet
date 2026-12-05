@@ -694,7 +694,7 @@ def main():
 
     figures = CHECK_ROOT / "figures"
     figures.mkdir(parents=True, exist_ok=True)
-    save_health(CHECK_ROOT, [("joint smoke", load_seed_rows(SMOKE_ROOT))])
+    health_path = save_health(figures, [("joint smoke", load_seed_rows(SMOKE_ROOT))])
 
     (CHECK_ROOT / "evaluation_config.json").write_text(
         json.dumps(vars(args), ensure_ascii=False, indent=2),
@@ -708,7 +708,7 @@ def main():
         "single_actor_regression": regression,
         "capacity": capacity,
         "evaluation_config": str(CHECK_ROOT / "evaluation_config.json"),
-        "figures": [str(figures / "training_health.png")],
+        "figures": [str(health_path)],
     }
     summary_path = CHECK_ROOT / "summary.json"
     summary_path.write_text(
