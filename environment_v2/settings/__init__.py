@@ -44,6 +44,6 @@ def load_settings(directory: str | Path) -> Settings:
         raise ValueError("flight_duration_s 必须大于 0")
     if settings.uav.flight_duration_s > settings.scheduling.slot_duration_s:
         raise ValueError("flight_duration_s 不得超过 slot_duration_s")
-    if not 0 < settings.scheduling.deadline_s <= settings.scheduling.slot_duration_s:
-        raise ValueError("deadline_s 必须大于 0 且不超过 slot_duration_s")
+    if settings.scheduling.deadline_s <= 0:
+        raise ValueError("deadline_s 必须大于 0")
     return settings
