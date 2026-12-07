@@ -593,7 +593,7 @@ class MAPPO:
         return self.ppo_update_full(batch)
 
     def train_replay(self, batch):
-        """重算单步 TD，按配置更新学习分支，归一化统计只更新一次。"""
+        """逐段重算 GAE，段末非终止时自举，归一化统计只更新一次。"""
         started = perf_counter()
         next_graphs = batch.pop("next_global_graphs", None)
         if next_graphs is not None:
@@ -616,8 +616,17 @@ class MAPPO:
             mean, variance = self.value_normalizer.running_mean_var()
             current, following = value_at(), value_at(True)
             values = current * variance.sqrt() + mean
-            targets = batch["rewards"] + self.args.gamma * (1-batch["dones"])*(following*variance.sqrt()+mean)
-            advantages = targets-values
+            length = self.args.sequence_length
+            continuation = (1-batch["dones"]).reshape(-1,length,1)
+            deltas = (batch["rewards"] + self.args.gamma*(1-batch["dones"])
+                      *(following*variance.sqrt()+mean)-values).reshape(-1,length,1)
+            sequence_advantages = torch.empty_like(deltas)
+            gae = torch.zeros_like(deltas[:,0])
+            for slot in reversed(range(length)):
+                gae = deltas[:,slot] + self.args.gamma*self.args.gae_lambda*continuation[:,slot]*gae
+                sequence_advantages[:,slot] = gae
+            advantages = sequence_advantages.reshape(-1,1)
+            targets = advantages+values
             self.replay_targets, self.replay_values = targets.detach(), values.detach()
             advantages = (advantages-advantages.mean())/(advantages.std(unbiased=False)+1e-5)
             self.value_normalizer.update(targets)

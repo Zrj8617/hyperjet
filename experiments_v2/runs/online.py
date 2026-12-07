@@ -9,6 +9,7 @@ import atexit
 import json
 import multiprocessing as mp
 from pathlib import Path
+from shutil import copyfile, copyfileobj
 import signal
 import sys
 from time import perf_counter
@@ -36,8 +37,8 @@ def build_args(device=None, method_config=None, **overrides):
     from methods_v2.mappo.policy import checkpoint_args
     with Path(method_config or ROOT/"config/methods/mappo.toml").open("rb") as stream:
         values = tomllib.load(stream)
-    defaults = dict(num_envs=5,buffer_capacity=200,prefill_steps=40,batch_size=32,
-                    update_every=1,ppo_epoch=1,total_cycles=1,eval_every=10,tf32=False)
+    defaults = dict(num_envs=5, buffer_capacity=10000, batch_size=5, sequence_length=128,
+                    ppo_epoch=1, total_cycles=1, eval_every=1, checkpoint_every=0, tf32=False)
     for key,value in defaults.items(): values.setdefault(key,value)
     if method_config is None or Path(method_config).resolve() == (ROOT/"config/methods/mappo.toml").resolve():
         values["ppo_epoch"] = 1
@@ -51,14 +52,30 @@ def build_args(device=None, method_config=None, **overrides):
 class OnlineRunner:
     """父进程持有模型，固定 worker 仅执行环境与特征计算。"""
 
-    def __init__(self, settings, args, emit, parallel=True):
+    def __init__(self, settings, args, emit, parallel=True, checkpoint=None):
         """创建固定 Pipe worker，初始化全局单调回合号。"""
+        episode_slots = settings.scheduling.arrival_slots
+        if not 1 <= args.sequence_length <= episode_slots:
+            raise ValueError("片段长度必须介于1和episode的时隙数之间")
+        if not 1 <= args.batch_size <= args.num_envs:
+            raise ValueError("每批轨迹数不能超过预采样的环境数")
+        # 新一批轨迹达到抽样长度前，仍要保留足够的完整轨迹。
+        minimum = max(args.num_envs * episode_slots,
+                      args.batch_size * episode_slots + args.num_envs * (args.sequence_length - 1))
+        if args.buffer_capacity < minimum:
+            raise ValueError(f"缓存容量至少需要{minimum}个slot，保证每轮都有足够轨迹")
         load_runtime()
         from experiments_v2.runs.worker import Environment, serve
         torch.set_num_threads(1)
         torch.manual_seed(args.train_seed)
         self.settings,self.args,self.emit,self.parallel = settings,args,emit,parallel
         self.next_episode = self.completed_episodes = self.env_steps = self.round = self.updates = 0
+        if checkpoint is not None:
+            self.completed_episodes = checkpoint["completed_episodes"]
+            self.next_episode = checkpoint["next_episode"] - args.num_envs
+            self.env_steps = checkpoint["env_steps"]
+            self.round = self.env_steps // args.num_envs
+            self.updates = checkpoint["update"]
         self.frames,self.generators,self.episodes = [],[],[]
         self.connections,self.processes,self.worker_info = [],[],[]
         self.closed = False
@@ -92,12 +109,22 @@ class OnlineRunner:
             with torch.random.fork_rng(devices=[]): self.sampler = Policy(builder,args)
             self.modules = ["flight_actor","placement_actor","critic"] if self.policy.joint else ["actor","critic"]
             self.trainer = MAPPO(self.policy,args)
+            self.optimizers = (["flight_optimizer", "placement_optimizer"] if self.policy.joint else ["actor_optimizer"])
+            self.optimizers.append("critic_optimizer")
+            if checkpoint is not None:
+                for name in self.modules:
+                    getattr(self.policy, name).load_state_dict(checkpoint[name])
+                for name in self.optimizers:
+                    getattr(self.trainer, name).load_state_dict(checkpoint[name])
+                self.trainer.value_normalizer.load_state_dict(checkpoint["value_normalizer"])
             self.trainer._move_models(self.trainer.device)
             self.trainer._gpu_active = self.trainer.device.type == "cuda"
             torch.backends.cuda.matmul.allow_tf32 = args.tf32
             torch.backends.cudnn.allow_tf32 = args.tf32
             self.buffer = ReplayBuffer(args.buffer_capacity,args)
             self.rng = np.random.default_rng(np.random.SeedSequence([args.train_seed,701]))
+            if checkpoint is not None:
+                self.rng.bit_generator.state = checkpoint["numpy_rng"]
             self.sync_policy()
         except BaseException:
             self.close()
@@ -130,6 +157,12 @@ class OnlineRunner:
             getattr(self.sampler,name).load_state_dict({k:v.detach().cpu() for k,v in getattr(self.policy,name).state_dict().items()})
             getattr(self.sampler,name).eval()
 
+    def prefill(self):
+        """收完当前回合的剩余时隙，期间不更新参数。"""
+        slots = self.settings.scheduling.arrival_slots
+        for _ in range(self.round % slots, slots):
+            self.step(learn=False)
+
     def step(self,learn=True):
         """同版策略生成各环境动作，再并行推进并抽批训练。"""
         started = perf_counter()
@@ -152,7 +185,10 @@ class OnlineRunner:
             following = result["frame"]
             next_state = following["features"].state if following is not None else np.zeros_like(sample["state"])
             self.buffer.add(sample,result["reward"],next_state,result["done"],self.round,self.updates,
-                            following["inputs"] if self.args.critic == "hgnn" and following is not None else None)
+                            following["inputs"] if self.args.critic == "hgnn" and following is not None else None,
+                            env_id=i,episode=self.episodes[i],slot=result["slot"])
+            self.emit_step("train_step",i,self.episodes[i],self.args.train_seed,result,
+                           self.env_steps+self.args.num_envs)
             if result["done"]:
                 self.completed_episodes += 1
                 self.emit(dict(kind="train_episode",update=self.updates,episode=self.episodes[i],
@@ -162,7 +198,7 @@ class OnlineRunner:
         timing["environment_s"] = perf_counter()-before
         self.env_steps += self.args.num_envs
         stats,losses = {},{}
-        if learn and (self.round+1-self.args.prefill_steps)%self.args.update_every == 0:
+        if learn:
             before = perf_counter()
             batch,stats,_ = self.buffer.sample(self.args.batch_size,self.rng,self.round,self.updates)
             timing["packing_s"] = perf_counter()-before
@@ -176,18 +212,39 @@ class OnlineRunner:
             self.sync_policy()
             timing["sync_s"] = perf_counter()-before
         self.round += 1
+        if self.buffer.slot_count == self.buffer.capacity:
+            timing.update(self.measure_memory())
         mean,variance = self.trainer.value_normalizer.running_mean_var()
         row = dict(kind="update" if losses else "prefill",update=self.updates,env_steps=self.env_steps,
-                   completed_episodes=self.completed_episodes,cycle=self.round//self.settings.scheduling.arrival_slots,
-                   buffer_bytes=self.buffer.memory_bytes(),valuenorm_mean=mean.detach().cpu().tolist(),
+                   completed_episodes=self.completed_episodes,cycle=self.updates//self.settings.scheduling.arrival_slots,
+                   buffer_slots=self.buffer.slot_count,buffer_bytes=self.buffer.memory_bytes(),valuenorm_mean=mean.detach().cpu().tolist(),
                    valuenorm_variance=variance.detach().cpu().tolist(),elapsed_s=perf_counter()-started,
                    **timing,**stats,**losses)
         self.emit(row)
         return row
 
+    def measure_memory(self):
+        """记录满池时主进程和worker按比例分摊的实际驻留内存。"""
+        from methods_v2.learning.profiling import process_memory
+
+        pids = [os.getpid(), *(process.pid for process in self.processes)]
+        pss_kb = 0
+        for pid in pids:
+            with Path(f"/proc/{pid}/smaps_rollup").open(encoding="utf-8") as stream:
+                pss = next(line for line in stream if line.startswith("Pss:"))
+            pss_kb += int(pss.split()[1])
+        return dict(full_pool_pss_mb=pss_kb / 1024, trainer_peak_rss_mb=process_memory()["peak_rss_mb"])
+
+    def emit_step(self, kind, env_id, episode, seed, result, env_steps):
+        """记录即时奖励及加权惩罚，slot从0计数，env_steps是累计训练交互数。"""
+        self.emit(dict(kind=kind,train_seed=self.args.train_seed,seed=seed,env_id=env_id,
+                       episode=episode,slot=result["slot"],env_steps=env_steps,
+                       update=self.updates,reward=result["reward"],done=result["done"],
+                       delay_penalty=result["delay_penalty"],energy_penalty=result["energy_penalty"]))
+
     def evaluate(self,episodes=None):
         """各worker用独立评估环境并行推进，训练帧及随机流保持原位。"""
-        from experiments_v2.runs.metrics import EpisodeMetrics
+        started = perf_counter()
         count = episodes or self.args.evaluation_episodes
         metrics = []
         for first in range(0,count,self.args.num_envs):
@@ -209,13 +266,15 @@ class OnlineRunner:
                     results = [self.receive(i) for i in active]
                 else: results = [envs[i].step(action) for i,action in zip(active,actions)]
                 for i,result in zip(active,results):
+                    self.emit_step("evaluation_step",i,ids[i],self.args.evaluation_seed,result,self.env_steps)
                     if result["done"]: reports[i] = result["totals"]
                     else: frames[i] = result["frame"]
             for i,episode in enumerate(ids):
                 self.emit(dict(kind="evaluation_episode",update=self.updates,env_steps=self.env_steps,
                                seed=self.args.evaluation_seed,episode=episode,**reports[i].report()))
                 metrics.append(reports[i])
-        row = dict(kind="evaluation",update=self.updates,env_steps=self.env_steps,**summarize(metrics))
+        row = dict(kind="evaluation", update=self.updates, env_steps=self.env_steps, **summarize(metrics))
+        row["evaluation_s"] = perf_counter() - started
         self.emit(row)
         return row
 
@@ -230,11 +289,12 @@ class OnlineRunner:
                      completed_episodes=self.completed_episodes,next_episode=self.next_episode,
                      checkpoint_scope="evaluation",value_normalizer=self.trainer.value_normalizer.state_dict(),
                      numpy_rng=self.rng.bit_generator.state)
-        names = ["flight_optimizer","placement_optimizer"] if self.policy.joint else ["actor_optimizer"]
         for name in self.modules: state[name] = getattr(self.policy,name).state_dict()
-        for name in names+["critic_optimizer"]: state[name] = getattr(self.trainer,name).state_dict()
+        for name in self.optimizers: state[name] = getattr(self.trainer,name).state_dict()
         path.parent.mkdir(parents=True,exist_ok=True)
-        torch.save(cpu(state),path)
+        temporary = path.with_suffix(".tmp")
+        torch.save(cpu(state), temporary)
+        temporary.replace(path)
 
     def close(self):
         """正常关闭或异常退出时回收本入口创建的全部worker。"""
@@ -254,11 +314,22 @@ class OnlineRunner:
 def parse_options():
     """自动提供全部方法TOML键和在线参数的CLI覆盖。"""
     initial = argparse.ArgumentParser(add_help=False)
-    initial.add_argument("--method-config",type=Path,default=ROOT/"config/methods/mappo.toml")
+    initial.add_argument("--method-config", type=Path)
+    initial.add_argument("--resume", type=Path, help="从已完成运行的末次checkpoint恢复并重建回放池")
     known,_ = initial.parse_known_args()
     args = build_args(method_config=known.method_config)
+    checkpoint = None
+    config_default = ROOT / "config"
+    method_config = known.method_config or config_default / "methods/mappo.toml"
+    if known.resume is not None:
+        from methods_v2.mappo.policy import checkpoint_args
+        checkpoint = torch.load(known.resume, map_location="cpu", weights_only=False)
+        args = checkpoint_args(vars(args) | checkpoint["args"])
+        config_default = known.resume.parent.parent / "config"
+        if known.method_config is None:
+            method_config = config_default / "methods" / Path(args.method_config_path).name
     parser = argparse.ArgumentParser(parents=[initial])
-    parser.add_argument("--config",type=Path,default=ROOT/"config")
+    parser.add_argument("--config", type=Path, default=config_default)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--seed",type=int,dest="train_seed")
     parser.add_argument("--ppo-epochs",type=int,dest="ppo_epoch")
@@ -273,10 +344,11 @@ def parse_options():
     values = vars(options).copy()
     config,output = values.pop("config"),values.pop("output")
     values.pop("method_config")
+    resume = values.pop("resume")
     nested = values.pop("set")
     environment_overrides = values.pop("env_set")
     args.environment_overrides = environment_overrides
-    args.method_config_path = str(known.method_config)
+    args.method_config_path = str(method_config)
     vars(args).update({k:v for k,v in values.items() if v is not None})
     for assignment in nested:
         name,text = assignment.split("=",1)
@@ -284,16 +356,45 @@ def parse_options():
         parts = name.split(".")
         for part in parts[:-1]: target = target[part]
         target[parts[-1]] = tomllib.loads("value="+text)["value"]
-    if min(args.num_envs,args.batch_size,args.buffer_capacity,args.update_every,args.ppo_epoch,args.eval_every,args.total_cycles) < 1:
-        parser.error("在线规模与更新间隔必须为正数")
-    if min(args.prefill_steps*args.num_envs,args.buffer_capacity) < args.batch_size:
-        parser.error("prefill及缓存容量必须容纳一个无放回batch")
-    return config,output,args
+    if min(args.num_envs,args.ppo_epoch,args.eval_every,args.total_cycles) < 1:
+        parser.error("在线规模、训练周期和评估间隔必须为正数")
+    if args.checkpoint_every < 0:
+        parser.error("checkpoint间隔不能为负数")
+    return config, output, args, resume, checkpoint
+
+
+def copy_checkpoint(source, target):
+    """替换一个保留副本，写入完成前继续保留旧文件。"""
+    temporary = target.with_suffix(".tmp")
+    copyfile(source, temporary)
+    temporary.replace(target)
+
+
+def copy_history(resume, checkpoint, metrics, steps):
+    """将已完成来源的逐步和汇总日志接到新运行前面。"""
+    parent = resume.parent.parent
+    best = None
+    with (parent / "metrics.jsonl").open(encoding="utf-8") as previous:
+        row = {}
+        for line in previous:
+            row = json.loads(line)
+            if row["kind"] == "evaluation" and (best is None or row["episode_return"] > best["episode_return"]):
+                best = row
+        if (row.get("kind"), row.get("update"), row.get("env_steps")) != (
+            "run_timing", checkpoint["update"], checkpoint["env_steps"]
+        ):
+            raise ValueError("续跑需要原运行正常结束后的末次checkpoint")
+        previous.seek(0)
+        copyfileobj(previous, metrics)
+    with (parent / "steps.jsonl").open(encoding="utf-8") as previous:
+        copyfileobj(previous, steps)
+    return best
 
 
 def main():
-    """按总交互周期运行，Prefill包含在训练交互预算中。"""
-    config,output,args = parse_options()
+    """先预采样一个回合，再按训练周期更新和评估。"""
+    started = perf_counter()
+    config, output, args, resume, checkpoint = parse_options()
     from environment_v2.settings import load_settings
     from dataclasses import replace, asdict
     settings = load_settings(config)
@@ -301,6 +402,16 @@ def main():
         field,text = assignment.split("=",1)
         section,key = field.split(".",1)
         settings = settings._replace(**{section:replace(getattr(settings,section),**{key:tomllib.loads("value="+text)["value"]})})
+    args.prefill_steps = settings.scheduling.arrival_slots
+    args.update_every = 1
+    if checkpoint is not None:
+        if checkpoint["args"]["train_seed"] != args.train_seed:
+            raise ValueError("续跑须沿用原训练种子")
+        if checkpoint["env_steps"] % (args.num_envs * args.prefill_steps):
+            raise ValueError("续跑须从完整回合边界开始")
+        args.resume_checkpoint = str(resume)
+        args.start_update = checkpoint["update"]
+        args.start_env_steps = checkpoint["env_steps"]
     output.mkdir(parents=True,exist_ok=True)
     seed = output/f"seed{args.train_seed}"
     seed.mkdir(exist_ok=False)
@@ -327,22 +438,72 @@ def main():
     save_config(seed)
     runner = None
     try:
-        with (seed/"metrics.jsonl").open("w",encoding="utf-8",buffering=1) as stream:
-            def emit(row): stream.write(json.dumps(row,allow_nan=False)+"\n")
+        with (seed/"metrics.jsonl").open("w",encoding="utf-8",buffering=1) as stream, \
+                (seed/"steps.jsonl").open("w",encoding="utf-8") as steps:
+            def emit(row):
+                target = steps if row["kind"] in ("train_step","evaluation_step") else stream
+                target.write(json.dumps(row,allow_nan=False)+"\n")
+                if row["kind"] in ("train_episode","evaluation_episode"):
+                    steps.flush()
+            best_return = float("-inf")
+            checkpoints = seed / "checkpoints"
+            latest = checkpoints / "latest.pt"
+            best_path = checkpoints / "best.pt"
+            cycle_slots = settings.scheduling.arrival_slots
+            snapshot_steps = args.checkpoint_every * cycle_slots * args.num_envs
+            if checkpoint is not None:
+                history_best = copy_history(resume, checkpoint, stream, steps)
+                if snapshot_steps:
+                    checkpoints.mkdir()
+                    copy_checkpoint(resume, latest)
+                    source_best = resume.parent / "best.pt"
+                    if not source_best.exists():
+                        source_best = resume.parent / f"checkpoint_{history_best['update']:06d}.pt"
+                    copy_checkpoint(source_best, best_path)
+                    best_return = history_best["episode_return"]
+                    if checkpoint["env_steps"] % snapshot_steps == 0:
+                        copy_checkpoint(resume, checkpoints / f"checkpoint_{checkpoint['update']:06d}.pt")
             emit(dict(kind="configuration",**vars(args)))
-            runner = OnlineRunner(settings,args,emit)
+            runner = OnlineRunner(settings, args, emit, checkpoint=checkpoint)
+            start_update, start_env_steps = runner.updates, runner.env_steps
             (output/"workers.json").write_text(json.dumps(runner.worker_info,indent=2))
             def interrupted(signum,frame): raise KeyboardInterrupt
             signal.signal(signal.SIGTERM,interrupted)
+            before = perf_counter()
+            runner.prefill()
+            prefill_s = training_s = perf_counter() - before
+            evaluation_s = 0.
             last_eval = -1
-            for _ in range(args.total_cycles*settings.scheduling.arrival_slots):
-                runner.step(learn=runner.round >= args.prefill_steps)
-                if runner.round%(args.eval_every*settings.scheduling.arrival_slots)==0:
-                    runner.evaluate()
-                    runner.save_checkpoint(seed/"checkpoints"/f"checkpoint_{runner.updates:06d}.pt")
-                    last_eval = runner.round
-            if runner.round != last_eval: runner.evaluate()
-            runner.save_checkpoint(seed/"checkpoints"/f"checkpoint_{runner.updates:06d}.pt")
+
+            def assess():
+                nonlocal evaluation_s, best_return
+                row = runner.evaluate()
+                evaluation_s += row["evaluation_s"]
+                numbered = checkpoints / f"checkpoint_{runner.updates:06d}.pt"
+                if not snapshot_steps:
+                    runner.save_checkpoint(numbered)
+                    return
+                runner.save_checkpoint(latest)
+                if row["episode_return"] > best_return:
+                    copy_checkpoint(latest, best_path)
+                    best_return = row["episode_return"]
+                if runner.env_steps % snapshot_steps == 0:
+                    copy_checkpoint(latest, numbered)
+
+            for _ in range(args.total_cycles * cycle_slots):
+                before = perf_counter()
+                runner.step()
+                training_s += perf_counter() - before
+                if runner.updates % (args.eval_every * cycle_slots) == 0:
+                    assess()
+                    last_eval = runner.updates
+            if runner.updates != last_eval:
+                assess()
+            total_s = perf_counter() - started
+            emit(dict(kind="run_timing", update=runner.updates, env_steps=runner.env_steps,
+                      start_update=start_update, start_env_steps=start_env_steps,
+                      total_s=total_s, training_s=training_s, prefill_s=prefill_s,
+                      evaluation_s=evaluation_s, overhead_s=total_s-training_s-evaluation_s))
     finally:
         if runner is not None: runner.close()
     train.write_summary(output.name,"online",output)

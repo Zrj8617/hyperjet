@@ -1,4 +1,4 @@
-"""持久worker、全策略分支、回放TD及短程吞吐验收。"""
+"""持久worker、全策略分支、回放GAE及短程吞吐验收。"""
 
 import os
 for _key in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"):
@@ -82,9 +82,15 @@ def main():
                 finally: serial.close()
                 assert error == 0
                 report["worker_equivalence"] = dict(max_error=error,torch_loaded=False)
-            while runner.round < args.prefill_steps: runner.step(False)
-            batch,_,indices = runner.buffer.sample(args.batch_size,runner.rng,runner.round,runner.updates)
-            assert len(set(indices.tolist())) == args.batch_size
+            runner.prefill()
+            batch,_,segments = runner.buffer.sample(args.batch_size,runner.rng,runner.round,runner.updates)
+            assert len({episode for episode, _ in segments}) == args.batch_size
+            for episode, start in segments:
+                records = runner.buffer.episodes[episode]["records"][start:start + args.sequence_length]
+                assert len({(r["env_id"],r["episode"]) for r in records}) == 1
+                assert [r["slot"] for r in records] == list(range(records[0]["slot"],records[0]["slot"]+args.sequence_length))
+                assert not any(r["done"] for r in records[:-1])
+            assert len(batch["rewards"]) == args.batch_size*args.sequence_length
             expected = None
             if label == "HHH":
                 torch.use_deterministic_algorithms(True)
@@ -92,15 +98,23 @@ def main():
                     norm = runner.trainer.value_normalizer
                     mean,var = norm.running_mean_var()
                     following = runner.policy.critic(batch["next_global_graphs"],batch["next_global_stats"].to(options.device))
-                    expected = batch["rewards"].to(options.device)+args.gamma*(1-batch["dones"].to(options.device))*(following*var.sqrt()+mean)
+                    current = runner.policy.critic(batch["global_graphs"],batch["global_stats"].to(options.device))*var.sqrt()+mean
+                    continuation = (1-batch["dones"].to(options.device)).reshape(-1,args.sequence_length,1)
+                    deltas = (batch["rewards"].to(options.device)+args.gamma*(1-batch["dones"].to(options.device))*(following*var.sqrt()+mean)-current).reshape(-1,args.sequence_length,1)
+                    advantages = torch.zeros_like(deltas)
+                    gae = torch.zeros_like(deltas[:,0])
+                    for slot in reversed(range(args.sequence_length)):
+                        gae = deltas[:,slot]+args.gamma*args.gae_lambda*continuation[:,slot]*gae
+                        advantages[:,slot] = gae
+                    expected = advantages.reshape(-1,1)+current
             with patch.object(runner.trainer.value_normalizer,"update",wraps=runner.trainer.value_normalizer.update) as update:
                 losses = runner.trainer.train_replay(batch)
                 assert update.call_count == 1
             assert all(np.isfinite(list(losses.values())))
-            td_error = float((expected-runner.trainer.replay_targets).abs().max()) if expected is not None else 0.
-            print("TD_ERROR",label,td_error,flush=True)
+            gae_error = float((expected-runner.trainer.replay_targets).abs().max()) if expected is not None else 0.
+            print("GAE_ERROR",label,gae_error,flush=True)
             if label == "HHH": torch.use_deterministic_algorithms(False)
-            assert td_error == 0
+            assert gae_error == 0
             assert torch.isfinite(runner.trainer.replay_targets).all()
             runner.sync_policy()
             runner.updates += 1
@@ -138,6 +152,12 @@ def main():
                 assert evaluation_error == 0
                 report["evaluation_equivalence"] = dict(max_error=evaluation_error)
             assert all(result["invalid"] == 0 for result in runner.last_results)
+            step_rows = [r for r in rows if r["kind"] in ("train_step","evaluation_step")]
+            assert all(abs(r["reward"]+r["delay_penalty"]+r["energy_penalty"]) < 1e-12 for r in step_rows)
+            for episode_row in (r for r in rows if r["kind"] == "evaluation_episode"):
+                episode_steps = [r for r in step_rows if r["kind"] == "evaluation_step" and r["episode"] == episode_row["episode"]]
+                assert len(episode_steps) == settings.scheduling.arrival_slots
+                assert abs(sum(r["reward"] for r in episode_steps)-episode_row["episode_return"]) < 1e-9
             if label == "MMM" and not options.benchmark:
                 def reference(name,file):
                     spec = importlib.util.spec_from_file_location(name,ROOT/"reference"/file)
@@ -160,7 +180,7 @@ def main():
             keys=("environment_s","action_s","packing_s","learning_s","sync_s","elapsed_s")
             measured=timed[10:] if len(timed)>10 else timed
             means={k:float(np.mean([r[k] for r in measured])) for k in keys}
-            report["checks"][label] = dict(pass_=True,td_max_error=td_error,evaluation=evaluation,
+            report["checks"][label] = dict(pass_=True,gae_max_error=gae_error,evaluation=evaluation,
                 worker_info=runner.worker_info,timing=means,evaluation_seconds=evaluation_seconds,
                 fractions={k:means[k]/means["elapsed_s"] for k in keys[:-1]},
                 cache_bytes=runner.buffer.memory_bytes(),rss_peak_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,

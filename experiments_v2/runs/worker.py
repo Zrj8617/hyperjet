@@ -12,7 +12,7 @@ import numpy as np
 from environment_v2.simulator import Simulator
 from methods_v2.ers import ERS
 from methods_v2.mappo.features import FeatureBuilder
-from methods_v2.mappo.reward import compute_reward
+from methods_v2.mappo.reward import compute_penalties
 from methods_v2.baselines.policies import choose_heft, choose_heft_uav, follow_users
 from experiments_v2.runs.metrics import EpisodeMetrics
 
@@ -104,13 +104,16 @@ class Environment:
             flight = action
             placements = {"heft":choose_heft,"heft_uav":choose_heft_uav}[self.args.placement](self.snapshot,self.ers)
         result, following = self.env.step(flight, placements)
-        reward = compute_reward(result,self.settings.scheduling.deadline_s,self.args.expected_arrivals,
+        delay_penalty, energy_penalty = compute_penalties(result,self.settings.scheduling.deadline_s,self.args.expected_arrivals,
                                 reward_mode=self.args.reward_mode,delay_count=self.args.delay_count,
                                 flight_energy_ref=self.args.flight_energy_ref)
+        reward = -(delay_penalty + energy_penalty)
+        slot = self.snapshot.slot
         self.metrics.add(self.snapshot,result,placements)
         self.metrics.reward += reward
         self.snapshot = following
-        return dict(reward=reward,done=result.done,
+        return dict(reward=reward,done=result.done,slot=slot,
+                    delay_penalty=delay_penalty,energy_penalty=energy_penalty,
                     frame=self.build_frame() if following is not None else None,
                     metrics=self.metrics.report() if result.done else None,
                     invalid=result.invalid_placements, totals=self.metrics if result.done else None)
