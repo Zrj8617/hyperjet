@@ -1,0 +1,17 @@
+[channel]
+# 全网共享总带宽，单位：Hz。（暂定，待模拟）
+total_bandwidth_hz = 20e6
+# 载波频率，单位：Hz。
+carrier_hz = 5e9
+# 地空双向与空空共用的视距附加损耗，单位：dB。
+los_loss_db = 1.2
+# 地空非视距附加损耗，单位：dB。
+nlos_loss_db = 23.0
+# 噪声功率谱密度，单位：dBm/Hz。（暂定）
+noise_density_dbm_per_hz = -174.0
+# 地空双向与空空直连的最小接收功率，单位：dBm。
+min_received_power_dbm = -80.0
+# 仰角 LoS 概率参数 alpha，仰角按度输入。（暂定）
+los_alpha = 9.61
+# 仰角 LoS 概率参数 beta，仰角按度输入。（暂定）
+los_beta = 0.16

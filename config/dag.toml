@@ -1,0 +1,33 @@
+[dag]
+# 每 DAG 最少节点数，单位：个。（暂定）
+min_tasks = 5
+# 每 DAG 最多节点数，单位：个。（暂定）
+max_tasks = 8
+# 每 DAG 最大层数，单位：层。（暂定）
+max_levels = 4
+# 每节点最大父节点数，单位：个。（暂定）
+max_parents = 3
+# 节点输入数据量下限，单位：bit。（暂定）
+min_input_bits = 300_000.0
+# 节点输入数据量上限，单位：bit。（暂定）
+max_input_bits = 2_800_000.0
+# 每个子任务输出数据量下限，单位：bit。（暂定）
+min_output_bits = 400_000.0
+# 每个子任务输出数据量上限，单位：bit。（暂定）
+max_output_bits = 2_000_000.0
+# 整条 DAG 计算量下限，单位：cycles。
+min_cycles = 1.2e9
+# 整条 DAG 计算量上限，单位：cycles。
+max_cycles = 1.8e9
+# 计算量公式 n = input_bits / base_unit_bits 的基准数据量，单位：bit。（暂定）
+base_unit_bits = 27_306.67
+# 节点复杂度相对权重系数下限。（暂定）
+min_task_constant = 166_666.7
+# 节点复杂度相对权重系数上限。（暂定）
+max_task_constant = 500_000
+# 复杂度 n 的抽样概率，无量纲。（暂定）
+linear_probability = 0.2
+# 复杂度 n × log2(n) 的抽样概率，无量纲。（暂定）
+log_probability = 0.7
+# 复杂度 n × log2(n)² 的抽样概率，无量纲。（暂定）
+squared_log_probability = 0.1

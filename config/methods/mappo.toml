@@ -1,0 +1,117 @@
+# 共享 Actor 的学习率。
+lr = 0.0005
+# critic 学习率。
+critic_lr = 0.0005
+# Adam 分母中的数值常数。
+opti_eps = 0.00001
+# Adam 权重衰减系数。
+weight_decay = 0.0
+# 每批样本的 PPO 更新轮数。
+ppo_epoch = 5
+# 改派版并行环境数。
+num_envs = 5
+# 预采阶段每个环境采集的完整回合数。
+initial_episodes = 2
+# 每个种子的磁盘回放容量，单位为环境步。
+buffer_capacity = 1000000
+# 每批无放回抽取的轨迹数。
+batch_size = 5
+# 每条轨迹抽取的连续环境步数。
+sequence_length = 128
+# 卸载损失和熵按动作或非空机步平均，可选 action、owner。
+placement_average = "action"
+# 每轮更新的小批次数。
+num_mini_batch = 1
+# 策略比值与归一化价值的裁剪范围。
+clip_param = 0.2
+# 两头分别使用的熵正则系数。
+entropy_coef = 0.01
+# 价值损失系数。
+value_loss_coef = 1.0
+# actor 与 critic 各自的梯度范数上限。
+max_grad_norm = 10.0
+# 团队奖励的折扣因子。
+gamma = 0.99
+# GAE 递推系数。
+gae_lambda = 0.95
+# 归一化价值误差的 Huber 分界点。
+huber_delta = 10.0
+# MLP 隐藏层宽度。
+hidden_size = 64
+# 输入映射之后的隐藏层数。
+layer_N = 1
+# HGNN 传播层数，可选 1 或 2。
+hgnn_num_layers = 1
+# HGNN 是否按关系独立聚合并拼接融合。
+hgnn_relation_split = false
+# 分关系编码是否启用节点、通道ReLU及两层融合MLP。
+hgnn_relation_nonlinear = false
+# 动作输出层正交初始化增益。
+gain = 0.01
+# 飞行 actor 参数共享方式：shared、per_uav、shared_id。
+flight_actor = "shared"
+# 飞行编码方式，可选 mlp 或 hgnn。
+flight_encoder = "mlp"
+# 飞行超图更新每块的时隙数。
+flight_chunk_size = 512
+# 放置 actor 编码方式，可选 mlp 或 hgnn。
+placement_actor = "mlp"
+# MLP Actor前置观测处理，可选train、raw、detach、frozen。
+observation_mode = "train"
+# 卸载 HGNN 打分头是否直连局部观测与完整任务特征。
+placement_direct_obs = false
+# critic 编码方式，可选 mlp 或 hgnn。
+critic = "mlp"
+# actor 看到的关联用户信息：full = 人数 + 重心 + 象限（59 维），quadrant = 人数 + 象限（57 维），count = 只有人数（53 维）。
+user_info = "full"
+# 飞行方式：actor（学习）或 follow（固定规则）。
+flight = "actor"
+# 放置方式：actor（学习）、heft（全局版）或 heft_uav（各自版）。
+placement = "actor"
+
+# 整回合入口每次更新前采样的完整回合数。
+episodes_per_update = 32
+# 整回合入口的并行采样进程数，online 使用 num_envs。
+rollout_workers = 32
+# 每时隙期望到达的 DAG 数，用于奖励缩放。
+expected_arrivals = 19.5
+# 奖励方式：v1 为改派版团队奖励，delay 为纯时延，energy 为时延与飞行能耗，cross_slot 另计 DAG 终态及算完的子任务。
+reward_mode = "v1"
+# 能耗版时延归一化的固定DAG参考数量。
+delay_count = 60.0
+# 能耗版团队每时隙飞行能耗参考值，单位：J。
+flight_energy_ref = 960.0
+# 训练场景及方法随机流的种子。
+train_seed = 0
+# 固定评估集的场景种子。
+evaluation_seed = 1
+# 固定评估集的回合数，从回合零开始。
+evaluation_episodes = 10
+# 每隔多少次更新执行确定性评估。
+evaluation_interval = 10
+# PyTorch 的 CPU 计算线程数。
+training_threads = 8
+# PPO更新设备，可选cpu、cuda或cuda:卡号；采样始终使用CPU。
+device = "cuda"
+# 放置更新每块的任务数上限，HGNN保持整图边界。
+placement_chunk_size = 16384
+# HGNN Critic每块的时隙数。
+critic_chunk_size = 512
+
+[hypergraph]
+# 是否使用超边成员角色嵌入。
+use_role_embedding = true
+
+[hypergraph.hyperedges]
+# 是否使用 DAG 依赖超边。
+dag_dependency = true
+# 是否使用任务二阶邻域超边。
+k_neighborhood = true
+# 是否使用 UE 归属超边。
+ownership = true
+# 是否使用无线覆盖超边。
+coverage = true
+# 是否使用 UAV 服务超边。
+service = true
+# 是否使用 KaHyPar 划分超边。
+partition = true

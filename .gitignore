@@ -1,0 +1,52 @@
+# Python 缓存
+__pycache__/
+output/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# VS Code 配置
+.vscode/
+
+# 模型和训练输出
+saved_models/
+train_logs/
+analysis_outputs/
+checkpoints/
+*.pth
+
+# 临时文件
+*.tmp
+*.log
+*.out
+*.zip
+*.tar.gz
+*.tar
+*.rar
+
+# CodeX 文件
+.codex/
+
+# 其他非代码文件
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.csv
+*.h5
+*.npy
+*.npz
+*.pkl
+
+# 自动生成文件夹
+.agents/
+
+# 实验日志/检查点（可再生成，不进入仓库）
+logs/
+
+# 允许收敛图进入仓库（docs/figures 下的图片随文档分发）
+!docs/figures/
+!docs/figures/*.png
+# 给师兄报告的配图随报告进仓库
+!docs/superpowers/reports/assets/**/*.png
